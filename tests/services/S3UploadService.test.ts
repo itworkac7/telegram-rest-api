@@ -243,3 +243,106 @@ describe("S3 calls against an endpoint that stops answering", () => {
 		}, 15_000);
 	});
 });
+
+describe("streamed document download", () => {
+	const MIB = 1024 * 1024;
+	const TELEGRAM_PART = 512 * 1024;
+	let app: FastifyInstance;
+	let harness: typeof import("../tester/DownloadHarness");
+	let sent: Array<{ command: string; bodyBytes?: number }>;
+
+	beforeEach(async () => {
+		stubS3Env();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.resetModules();
+		harness = await import("../tester/DownloadHarness");
+		const { S3UploadService } = await import("../../src/services/S3UploadService");
+		sent = [];
+		vi.spyOn(S3UploadService["getClient"](), "send").mockImplementation((async (command: {
+			constructor: { name: string };
+			input: { Body?: Uint8Array };
+		}) => {
+			const name = command.constructor.name;
+			sent.push({ command: name, bodyBytes: command.input.Body?.byteLength });
+			if (name === "HeadObjectCommand") throw Object.assign(new Error("NotFound"), { name: "NotFound" });
+			if (name === "CreateMultipartUploadCommand") return { UploadId: "upload-1" };
+			if (name === "UploadPartCommand") return { ETag: '"etag"' };
+			return {};
+		}) as never);
+		app = await harness.buildApp();
+	});
+
+	afterEach(async () => {
+		await app.close();
+	});
+
+	/** Streams `parts` Telegram-sized parts to outputFile, then settles with `end`. */
+	function streamingTelegram(parts: number, end: () => Promise<void> = async () => {}) {
+		const tg = harness.installTelegram({ messages: [harness.documentMessage(7)] });
+		tg.downloadFile.mockImplementation((async (_location: unknown, opts: { outputFile?: { write(b: Buffer): Promise<void> } }) => {
+			if (!opts.outputFile) throw new Error("downloadFile was asked for the whole file in one Buffer");
+			for (let i = 0; i < parts; i++) await opts.outputFile.write(Buffer.alloc(TELEGRAM_PART, i));
+			await end();
+		}) as never);
+	}
+
+	const downloadAttachments = () =>
+		app.inject({
+			method: "POST",
+			url: "/messages/DownloadAttachments",
+			payload: { sessionId: "sess-s3", peer: "456", messageIds: [7] },
+		});
+
+	it("document download is never held whole in memory", async () => {
+		streamingTelegram(24);
+
+		const response = await downloadAttachments();
+
+		expect(response.statusCode).toBe(200);
+		const parts = sent.filter((s) => s.command === "UploadPartCommand").map((s) => s.bodyBytes ?? 0);
+		expect(parts.length).toBeGreaterThan(1);
+		for (const bytes of parts) expect(bytes).toBeLessThanOrEqual(5 * MIB + TELEGRAM_PART);
+		expect(parts.reduce((a, b) => a + b, 0)).toBe(12 * MIB);
+		expect(sent.some((s) => s.command === "PutObjectCommand")).toBe(false);
+		expect(sent.at(-1)?.command).toBe("CompleteMultipartUploadCommand");
+	});
+
+	it("aborts the multipart upload and completes nothing when the download fails midway", async () => {
+		streamingTelegram(12, async () => {
+			throw Object.assign(new Error("400: FILE_REFERENCE_EXPIRED"), { code: 400, errorMessage: "FILE_REFERENCE_EXPIRED" });
+		});
+
+		const response = await downloadAttachments();
+
+		expect(response.statusCode).toBe(400);
+		await vi.waitFor(() => expect(sent.map((s) => s.command)).toContain("AbortMultipartUploadCommand"));
+		expect(sent.map((s) => s.command)).toContain("UploadPartCommand");
+		expect(sent.map((s) => s.command)).not.toContain("CompleteMultipartUploadCommand");
+	});
+
+	it("reports S3's own reason when it refuses a part while the download is still sending", async () => {
+		const { S3UploadService } = await import("../../src/services/S3UploadService");
+		const send = vi.mocked(S3UploadService["getClient"]().send);
+		const answer = send.getMockImplementation() as unknown as (command: object) => Promise<unknown>;
+		send.mockImplementation((async (command: object) => {
+			const reply = await answer(command);
+			if (command.constructor.name === "UploadPartCommand") {
+				throw Object.assign(new Error("Access Denied by bucket policy"), { name: "AccessDenied" });
+			}
+			// The upload rejects only after this round trip; an instant answer would hide the body closing first.
+			if (command.constructor.name === "AbortMultipartUploadCommand") {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			return reply;
+		}) as never);
+		streamingTelegram(24);
+
+		const response = await downloadAttachments();
+
+		expect(response.statusCode).toBe(400);
+		expect(response.json().message).toContain("Access Denied by bucket policy");
+		expect(sent.map((s) => s.command)).toContain("AbortMultipartUploadCommand");
+		expect(sent.map((s) => s.command)).not.toContain("CompleteMultipartUploadCommand");
+	});
+});

@@ -16,7 +16,6 @@ vi.hoisted(() => {
 
 interface TrackedUpdate {
 	set: Record<string, unknown>;
-	joinedTable: unknown;
 	where: RenderedCondition;
 }
 
@@ -75,20 +74,9 @@ function createMockDb() {
 		}),
 		update: () => ({
 			set: (data: Record<string, unknown>) => ({
-				from: (joinedTable: unknown) => ({
-					where: (condition: SQL) => {
-						trackedUpdates.push({
-							set: data,
-							joinedTable,
-							where: renderCondition(condition),
-						});
-						return Promise.resolve({ rowCount: updateRowCount });
-					},
-				}),
 				where: (condition: SQL) => {
 					trackedUpdates.push({
 						set: data,
-						joinedTable: undefined,
 						where: renderCondition(condition),
 					});
 					return Promise.resolve({ rowCount: updateRowCount });
@@ -115,7 +103,6 @@ vi.mock("../../src/database/DatabaseClient", () => ({
 }));
 
 import { DeliveryDispatcher } from "../../src/services/DeliveryDispatcher";
-import { tenantMessageState } from "../../src/database/schema";
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -484,45 +471,5 @@ describe("DeliveryDispatcher.wake coalescing", () => {
 		DeliveryDispatcher.wake(SESSION_ID);
 		await settle();
 		expect(drainSpy).toHaveBeenCalledTimes(2);
-	});
-});
-
-describe("DeliveryDispatcher.discardStrandedMessages", () => {
-	beforeEach(() => {
-		vi.clearAllMocks();
-		updateRowCount = 0;
-		trackedUpdates.length = 0;
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("discards rows stranded behind the old cursor", async () => {
-		updateRowCount = 3;
-		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-
-		await DeliveryDispatcher.discardStrandedMessages();
-
-		expect(trackedUpdates).toHaveLength(1);
-		expect(trackedUpdates[0].set).toEqual({
-			status: "delivery_failed",
-			delivery_failed_at: expect.any(Date),
-			last_delivery_error: "stranded by the old delivery cursor",
-		});
-		expect(trackedUpdates[0].joinedTable).toBe(tenantMessageState);
-		const condition = trackedUpdates[0].where;
-		expect(condition.sql).toContain(
-			'"messages"."session_id" = "tenant_message_state"."session_id"',
-		);
-		expect(condition.sql).toContain(
-			'"messages"."id" <= "tenant_message_state"."last_forwarded_id"',
-		);
-		expect(condition.sql).toContain('"messages"."status" = $1');
-		expect(condition.sql).not.toContain("select");
-		expect(condition.params).toEqual(["downloaded"]);
-		expect(logSpy).toHaveBeenCalledWith(
-			"[DeliveryDispatcher] Discarded 3 messages stranded by the old delivery cursor",
-		);
 	});
 });

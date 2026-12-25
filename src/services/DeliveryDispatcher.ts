@@ -1,7 +1,7 @@
-import { eq, and, asc, lte } from "drizzle-orm";
+import { eq, and, asc } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { DatabaseClient } from "../database/DatabaseClient";
-import { messages, telegramSessions, tenantMessageState } from "../database/schema";
+import { messages, telegramSessions } from "../database/schema";
 import { SessionStatus } from "../database/constants/SessionStatus";
 
 const CALLBACK_RETRY_BASE_DELAY_S = parseInt(
@@ -197,32 +197,6 @@ export class DeliveryDispatcher {
 			);
 			return null;
 		});
-	}
-
-	static async discardStrandedMessages(): Promise<void> {
-		const db = DatabaseClient.getInstance();
-
-		const discarded = await db.execute((d) =>
-			d
-				.update(messages)
-				.set({
-					status: "delivery_failed",
-					delivery_failed_at: new Date(),
-					last_delivery_error: "stranded by the old delivery cursor",
-				})
-				.from(tenantMessageState)
-				.where(
-					and(
-						eq(messages.session_id, tenantMessageState.session_id),
-						lte(messages.id, tenantMessageState.last_forwarded_id),
-						eq(messages.status, "downloaded"),
-					),
-				),
-		);
-
-		console.log(
-			`[DeliveryDispatcher] Discarded ${discarded.rowCount} messages stranded by the old delivery cursor`,
-		);
 	}
 
 	/**

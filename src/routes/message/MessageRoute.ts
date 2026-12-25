@@ -28,7 +28,7 @@ import {
 	MediaType,
 	RawMessageEntity,
 } from "../../telegram/TelegramUtils";
-import { S3UploadService } from "../../services/S3UploadService";
+import { S3UploadService, UploadSink } from "../../services/S3UploadService";
 import { TelegramClientService } from "../../telegram/TelegramClientService";
 import { SendTrace, sendDeadlineMs } from "../../telegram/SendTrace";
 
@@ -162,10 +162,19 @@ async function downloadAndUploadToS3(
 			});
 			throwIfFlooded(client, doc.dcId);
 			return withSessionSlot(context, async () => {
-				const buffer = await downloadGuarded(client, location, doc.dcId, control, onBytes);
-				if (buffer.length === 0) return { outcome: "skipped", attachments: [] };
-
-				const url = await uploadGuarded(control, buffer, fileName, doc.mimeType ?? undefined, subPath);
+				const uploaded: Promise<string | null> = S3UploadService.uploadStream(
+					fileName,
+					doc.mimeType ?? undefined,
+					subPath,
+					control.signal,
+					async (sink) => {
+						await downloadGuarded(client, location, doc.dcId, control, onBytes, sink);
+						// Only the last part and the completion are left, and they report no progress.
+						void control.withoutStall(() => uploaded.catch(() => null));
+					},
+				);
+				const url = await uploaded;
+				if (!url) return { outcome: "skipped", attachments: [] };
 				return stored("done", fileUniqueId, fileType, url);
 			});
 		});
@@ -206,7 +215,7 @@ function throwIfFlooded(client: TelegramClient, dcId: number): void {
 
 /**
  * Runs one file's download and upload under the job's per-session slot, if any.
- * The slot covers the upload too: the whole file stays in memory until S3 has it.
+ * The slot covers the upload too: download and upload run together until S3 has the file.
  */
 async function withSessionSlot<T>(
 	{ control, downloadSlot }: DownloadContext,
@@ -233,6 +242,7 @@ async function downloadGuarded(
 	dcId: number,
 	control: DownloadControl,
 	onBytes: (received: number) => void,
+	outputFile?: UploadSink,
 ): Promise<Buffer> {
 	// Checked again here: a flood wait can begin while the job waits for its slot.
 	throwIfFlooded(client, dcId);
@@ -243,6 +253,7 @@ async function downloadGuarded(
 		const result = await client.downloadFile(location, {
 			dcId,
 			signal: control.signal,
+			outputFile,
 			progressCallback: (downloaded) => {
 				onBytes(downloaded.toJSNumber());
 				control.progress();

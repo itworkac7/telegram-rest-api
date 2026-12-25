@@ -150,8 +150,8 @@ export function downloadSettings() {
 		// Unrelated to the client's maxConcurrentDownloads: 4, which teleproto never reads.
 		sessionConcurrency: envInt("DOWNLOAD_JOB_SESSION_CONCURRENCY", 4),
 		startGraceMs: envInt("DOWNLOAD_START_GRACE_MS", 2_000),
-		// downloadFile returns the whole file as one Buffer outside the V8 heap, which
-		// HeapPressureGuard does not see; a few large videos at once can get the process killed.
+		// Documents stream to S3 in parts, but a very large one still ties up the session's
+		// Telegram bandwidth for minutes.
 		maxFileBytes: envInt("DOWNLOAD_MAX_FILE_BYTES", 104_857_600),
 	};
 }

@@ -7,8 +7,9 @@ import bigInt from "big-integer";
 import { Api } from "teleproto";
 import { MessageRoute } from "../../src/routes/message/MessageRoute";
 import { TelegramClientService } from "../../src/telegram/TelegramClientService";
-import { S3UploadService } from "../../src/services/S3UploadService";
+import { S3UploadService, UploadSink } from "../../src/services/S3UploadService";
 import { ErrorResponse, SuccessResponse } from "../../src/http/ApiResponse";
+import { deliver, fakeUploadStream } from "../tester/DownloadHarness";
 
 const SESSION = "distinctive-session-string-7c1e";
 /** Shaped like a real session string: base64 characters change under URL encoding. */
@@ -19,6 +20,7 @@ const ACCESS_HASH = "7340128855512903347";
 
 type DownloadOptions = {
 	signal: AbortSignal;
+	outputFile?: UploadSink;
 	progressCallback?: (downloaded: bigInt.BigInteger, total: bigInt.BigInteger) => void;
 };
 type DownloadFn = (location: unknown, options: DownloadOptions) => Promise<Buffer>;
@@ -65,7 +67,9 @@ function cachedPhotoMessage(id: number): Api.Message {
 }
 
 function fakeTelegram(downloadFile: DownloadFn, balances = new Map<string, unknown>()) {
-	const download = vi.fn(downloadFile);
+	const download = vi.fn(async (location: unknown, options: DownloadOptions) =>
+		deliver(await downloadFile(location, options), options.outputFile),
+	);
 	const invoke = vi.fn(
 		async (request: { id: Api.InputMessageID[] }): Promise<unknown> =>
 			new Api.messages.Messages({
@@ -128,6 +132,7 @@ describe("download attachment routes", () => {
 		vi.spyOn(S3UploadService, "isConfigured").mockReturnValue(true);
 		exists = vi.spyOn(S3UploadService, "exists").mockResolvedValue(null);
 		upload = vi.spyOn(S3UploadService, "upload").mockResolvedValue(URL_ON_S3);
+		fakeUploadStream();
 		logs = [
 			vi.spyOn(console, "log").mockImplementation(() => {}),
 			vi.spyOn(console, "warn").mockImplementation(() => {}),

@@ -3,7 +3,7 @@ import Fastify, { FastifyInstance } from "fastify";
 import { vi } from "vitest";
 import { Api } from "teleproto";
 import { MessageRoute } from "../../src/routes/message/MessageRoute";
-import { S3UploadService } from "../../src/services/S3UploadService";
+import { S3UploadService, UploadSink } from "../../src/services/S3UploadService";
 import { TelegramClientService } from "../../src/telegram/TelegramClientService";
 
 export interface PendingDownload {
@@ -44,6 +44,30 @@ export function plainMessage(id: number): Api.Message {
 	});
 }
 
+/** Resolves the way teleproto does: with the bytes when no outputFile is given, else after writing them to it. */
+export async function deliver(data: Buffer, outputFile?: UploadSink): Promise<Buffer | undefined> {
+	if (!outputFile) return data;
+	await outputFile.write(data);
+	return undefined;
+}
+
+/**
+ * Stands in for S3UploadService.uploadStream: collects what the producer writes
+ * and hands it to S3UploadService.upload, so specs can stub and observe uploads in one place.
+ */
+export function fakeUploadStream() {
+	return vi.spyOn(S3UploadService, "uploadStream").mockImplementation(
+		async (fileName, contentType, subPath, signal, produce) => {
+			const chunks: Buffer[] = [];
+			await produce({ write: async (buffer) => void chunks.push(buffer) });
+			signal?.throwIfAborted();
+			const data = Buffer.concat(chunks);
+			if (data.length === 0) return null;
+			return S3UploadService.upload(data, fileName, contentType, subPath, signal);
+		},
+	);
+}
+
 /**
  * Fake Telegram client. A download stays pending until the test settles it; on
  * abort it resolves with partial bytes, the way teleproto does, so a route
@@ -54,8 +78,11 @@ export function installTelegram(options: { messages: Api.Message[]; autoFinish?:
 	const balances = new Map<string, unknown>();
 
 	const downloadFile = vi.fn(
-		(_location: unknown, opts: { signal?: AbortSignal; progressCallback?: (n: unknown) => void }) =>
-			new Promise<Buffer>((resolve, reject) => {
+		(
+			_location: unknown,
+			opts: { signal?: AbortSignal; outputFile?: UploadSink; progressCallback?: (n: unknown) => void },
+		) =>
+			new Promise<Buffer | undefined>((resolve, reject) => {
 				let settled = false;
 				const settle = (fn: () => void) => {
 					if (settled) return;
@@ -63,12 +90,13 @@ export function installTelegram(options: { messages: Api.Message[]; autoFinish?:
 					fn();
 				};
 				opts.signal?.addEventListener("abort", () =>
-					settle(() => resolve(Buffer.from("partial"))),
+					settle(() => resolve(deliver(Buffer.from("partial"), opts.outputFile))),
 				);
 				downloads.push({
 					signal: opts.signal,
 					progress: (bytes) => opts.progressCallback?.(bigInt(bytes)),
-					finish: (data = Buffer.from("full-file-bytes")) => settle(() => resolve(data)),
+					finish: (data = Buffer.from("full-file-bytes")) =>
+						settle(() => resolve(deliver(data, opts.outputFile))),
 					fail: (error) => settle(() => reject(error)),
 				});
 				if (options.autoFinish) downloads[downloads.length - 1].finish();
@@ -109,6 +137,7 @@ export function installS3(existing: string | null = null) {
 	const upload = vi
 		.spyOn(S3UploadService, "upload")
 		.mockImplementation(async (_buffer, name) => `https://s3.test/${name}`);
+	fakeUploadStream();
 	return { exists, upload };
 }
 

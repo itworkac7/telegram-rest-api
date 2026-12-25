@@ -1,8 +1,11 @@
+import { once } from "node:events";
+import { PassThrough } from "node:stream";
 import {
 	S3Client,
 	PutObjectCommand,
 	HeadObjectCommand,
 } from "@aws-sdk/client-s3";
+import { Upload } from "@aws-sdk/lib-storage";
 import { envInt } from "../telegram/DownloadControl";
 
 const S3_BUCKET = process.env.S3_BUCKET ?? "";
@@ -29,6 +32,14 @@ const MIME_MAP: Record<string, string> = {
 	pdf: "application/pdf",
 	bin: "application/octet-stream",
 };
+
+/** S3's smallest allowed part; with a queue of one, a streamed upload holds about two of them. */
+const STREAM_PART_BYTES = 5 * 1024 * 1024;
+
+/** Where a streamed upload's producer writes; write resolves once the body can take more. */
+export interface UploadSink {
+	write(buffer: Buffer): Promise<void>;
+}
 
 export class S3UploadService {
 	private static client: S3Client | null = null;
@@ -130,10 +141,6 @@ export class S3UploadService {
 		abortSignal?: AbortSignal,
 	): Promise<string> {
 		const client = this.getClient();
-		const ext = fileName.split(".").pop()?.toLowerCase() ?? "bin";
-		const resolvedContentType =
-			contentType ?? MIME_MAP[ext] ?? "application/octet-stream";
-
 		const key = this.buildKey(fileName, subPath);
 
 		// No object ACL is sent: buckets with Object Ownership set to
@@ -144,11 +151,82 @@ export class S3UploadService {
 				Bucket: S3_BUCKET,
 				Key: key,
 				Body: buffer,
-				ContentType: resolvedContentType,
+				ContentType: this.contentTypeFor(fileName, contentType),
 			}),
 			{ abortSignal },
 		);
 
 		return this.buildPublicUrl(key);
+	}
+
+	/**
+	 * Streams what `produce` writes to the sink into a multipart upload, so only
+	 * about two parts are in memory at a time. On any failure or abort the upload
+	 * is aborted and no object is stored.
+	 *
+	 * @param signal  Aborts the upload; the call then rejects with its reason
+	 * @param produce Writes the file to the sink and resolves once all of it was written
+	 * @return The public URL, or null when nothing was written
+	 */
+	static async uploadStream(
+		fileName: string,
+		contentType: string | undefined,
+		subPath: string | undefined,
+		signal: AbortSignal | undefined,
+		produce: (sink: UploadSink) => Promise<void>,
+	): Promise<string | null> {
+		const key = this.buildKey(fileName, subPath);
+		const body = new PassThrough();
+		const upload = new Upload({
+			client: this.getClient(),
+			params: {
+				Bucket: S3_BUCKET,
+				Key: key,
+				Body: body,
+				ContentType: this.contentTypeFor(fileName, contentType),
+			},
+			partSize: STREAM_PART_BYTES,
+			queueSize: 1,
+			leavePartsOnError: false,
+		});
+		const done = upload.done();
+		const failed = done.then(() => new Promise<never>(() => {}));
+		failed.catch(() => {});
+
+		let written = 0;
+		// No close(): teleproto closes its writer on failure too, which must not end the body.
+		const sink: UploadSink = {
+			write: async (buffer) => {
+				written += buffer.length;
+				// A refused part closes the body before the upload rejects, so wait for S3's own error.
+				if (!body.write(buffer)) await Promise.race([once(body, "drain").catch(() => failed), failed]);
+			},
+		};
+		const onAbort = () => void upload.abort();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			await produce(sink);
+			signal?.throwIfAborted();
+			if (written === 0) {
+				body.destroy();
+				await upload.abort();
+				return null;
+			}
+			body.end();
+			await done;
+			return this.buildPublicUrl(key);
+		} catch (error) {
+			body.destroy();
+			await upload.abort();
+			signal?.throwIfAborted();
+			throw error;
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
+	}
+
+	private static contentTypeFor(fileName: string, contentType?: string): string {
+		const ext = fileName.split(".").pop()?.toLowerCase() ?? "bin";
+		return contentType ?? MIME_MAP[ext] ?? "application/octet-stream";
 	}
 }

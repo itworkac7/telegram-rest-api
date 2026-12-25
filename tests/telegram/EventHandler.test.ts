@@ -316,7 +316,10 @@ describe("forwarded update payload", () => {
 		"Hg2Oi4Pn6Mf8Cx0Zl1Bj3o5D7e9S1r3U5w7q9YkAv1hGxLsNpQmIcRtJbFuWyEzKdVaHg2Oi4Pn6Mf8Cx0Zl1Bj3o5D7e9S1r3U5w7q9Yk=";
 	const sessionHash = createHash("sha256").update(sessionString, "utf8").digest("hex");
 
-	afterEach(() => vi.restoreAllMocks());
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+	});
 
 	it("stamps the receiving session hash on a realtime update", async () => {
 		const inserted = stubPersistence();
@@ -346,6 +349,41 @@ describe("forwarded update payload", () => {
 		expect(inserted).toHaveLength(1);
 		expect(JSON.parse(inserted[0].raw_payload).sessionHash).toBe(sessionHash);
 		expect(inserted[0].raw_payload).not.toContain(sessionString);
+	});
+
+	it("skips downloading an outgoing document over DOWNLOAD_MAX_FILE_BYTES and marks it download_failed", async () => {
+		vi.stubEnv("DOWNLOAD_MAX_FILE_BYTES", "1024");
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const inserted = stubPersistence();
+		const client = { downloadFile: vi.fn() };
+		const handler = new EventHandler(client as never, "7920216818", sessionString);
+		const message = new Api.Message({
+			id: 9300,
+			out: true,
+			peerId: new Api.PeerUser({ userId: bigInt(5409940124) }),
+			message: "",
+			date: 1785738169,
+			media: new Api.MessageMediaDocument({
+				document: new Api.Document({
+					id: bigInt(77),
+					accessHash: bigInt(1),
+					fileReference: Buffer.from([1]),
+					date: 0,
+					mimeType: "application/pdf",
+					size: bigInt(2048),
+					dcId: 2,
+					attributes: [],
+				}),
+			}),
+		});
+
+		await (handler as unknown as { persistUpdate: (u: Api.TypeUpdate) => Promise<void> }).persistUpdate(
+			new Api.UpdateNewMessage({ message, pts: 1, ptsCount: 1 }),
+		);
+
+		expect(client.downloadFile).not.toHaveBeenCalled();
+		expect(inserted).toHaveLength(1);
+		expect(JSON.parse(inserted[0].raw_payload).download_failed).toBe(true);
 	});
 });
 

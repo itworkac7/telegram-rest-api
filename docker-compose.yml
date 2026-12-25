@@ -11,15 +11,18 @@ services:
       dockerfile: docker/Dockerfile
       target: production
     restart: unless-stopped
+    # Hosts have 3.7GB, shared with monitoring. The cap makes a runaway restart
+    # only the api instead of taking the host down.
+    mem_limit: 2g
+    memswap_limit: 2g
     env_file:
       - .env
     volumes:
       - ./storage:/app/storage
     environment:
       - NODE_TLS_REJECT_UNAUTHORIZED=0
-      # Hosts are 4GB and dedicated to this stack; default V8 heap (~2GB) was
-      # exhausted in production (fatal OOM abort). Leave ~1GB for native/system.
-      - NODE_OPTIONS=--max-old-space-size=2560
+      # The heap fits inside the 2GB cap with room for file buffers, which live outside it.
+      - NODE_OPTIONS=--max-old-space-size=1536
     logging: *logging
 
   # Proxies all traffic to the API, except /storage/ which is served directly.

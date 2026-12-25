@@ -2,13 +2,11 @@ import { Api, TelegramClient } from "teleproto";
 import { Raw } from "teleproto/events";
 import { UpdateConnectionState } from "teleproto/network";
 import bigInt from "big-integer";
-import * as fs from "fs";
-import * as os from "os";
-import * as path from "path";
 import { eq, and } from "drizzle-orm";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { DeliveryDispatcher } from "../services/DeliveryDispatcher";
 import { S3UploadService } from "../services/S3UploadService";
+import { downloadSettings } from "./DownloadControl";
 import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 import { telegramSessions, messages } from "../database/schema";
 
@@ -91,6 +89,7 @@ interface RawInputDocument {
 	peerType: "user" | "chat" | "channel";
 	mimeType: string;
 	ext: string;
+	size?: number;
 }
 
 type RawInput = RawInputPhoto | RawInputChatPhoto | RawInputDocument;
@@ -483,6 +482,9 @@ export class EventHandler {
 			mediaList.map(async (media) => {
 				const rawInput: RawInput = JSON.parse(media.rawInputJson);
 				try {
+					if (rawInput.type === "document") {
+						return await this.storeDocument(rawInput, media.fileUniqueId);
+					}
 					const buffer = await this.downloadFile(rawInput);
 					if (!buffer || buffer.length === 0) return null;
 					return await this.uploadFile(
@@ -503,26 +505,43 @@ export class EventHandler {
 		);
 	}
 
-	private async downloadFile(rawInput: RawInput): Promise<Buffer> {
+	private async storeDocument(
+		rawInput: RawInputDocument,
+		fileUniqueId: string,
+	): Promise<string | null> {
+		const { maxFileBytes } = downloadSettings();
+		if (rawInput.size !== undefined && rawInput.size > maxFileBytes) {
+			console.warn(
+				`[EventHandler] Inline download skipped for ${fileUniqueId}: FILE_TOO_LARGE (${rawInput.size} bytes, limit ${maxFileBytes})`,
+			);
+			return null;
+		}
+		const location = new Api.InputDocumentFileLocation({
+			id: bigInt(rawInput.id),
+			accessHash: bigInt(rawInput.accessHash),
+			fileReference: Buffer.from(rawInput.fileReference, "base64"),
+			thumbSize: "",
+		});
+		return S3UploadService.uploadStream(
+			`${rawInput.messageId}_${fileUniqueId}.${rawInput.ext}`,
+			rawInput.mimeType || undefined,
+			rawInput.peerId,
+			undefined,
+			async (sink) => {
+				await this.client.downloadFile(location, { dcId: rawInput.dcId, outputFile: sink });
+			},
+		);
+	}
+
+	private async downloadFile(
+		rawInput: RawInputPhoto | RawInputChatPhoto,
+	): Promise<Buffer> {
 		if (rawInput.type === "chat_photo") {
 			const peer = await this.resolveInputPeer(rawInput);
 			const location = new Api.InputPeerPhotoFileLocation({
 				peer,
 				photoId: bigInt(rawInput.photoId),
 				big: true,
-			});
-			const result = await this.client.downloadFile(location, {
-				dcId: rawInput.dcId,
-			});
-			return this.toBuffer(result);
-		}
-
-		if (rawInput.type === "document") {
-			const location = new Api.InputDocumentFileLocation({
-				id: bigInt(rawInput.id),
-				accessHash: bigInt(rawInput.accessHash),
-				fileReference: Buffer.from(rawInput.fileReference, "base64"),
-				thumbSize: "",
 			});
 			const result = await this.client.downloadFile(location, {
 				dcId: rawInput.dcId,
@@ -549,30 +568,15 @@ export class EventHandler {
 	private async uploadFile(
 		buffer: Buffer,
 		fileUniqueId: string,
-		rawInput: RawInput,
+		rawInput: RawInputPhoto | RawInputChatPhoto,
 	): Promise<string> {
 		const messageId = "messageId" in rawInput ? rawInput.messageId : 0;
-		const subPath = rawInput.peerId;
-		const isDocument = rawInput.type === "document";
-		const fileName = isDocument
-			? `${messageId}_${fileUniqueId}.${rawInput.ext}`
-			: `${messageId}_${fileUniqueId}.jpg`;
-		const contentType = isDocument
-			? rawInput.mimeType || undefined
-			: "image/jpeg";
-
-		const tmpPath = path.join(os.tmpdir(), `tg_upload_${fileName}`);
-		fs.writeFileSync(tmpPath, buffer);
-		try {
-			return await S3UploadService.upload(
-				buffer,
-				fileName,
-				contentType,
-				subPath,
-			);
-		} finally {
-			fs.unlink(tmpPath, () => {});
-		}
+		return S3UploadService.upload(
+			buffer,
+			`${messageId}_${fileUniqueId}.jpg`,
+			"image/jpeg",
+			rawInput.peerId,
+		);
 	}
 
 	private async resolveInputPeer(
@@ -768,6 +772,7 @@ export class EventHandler {
 					peerType,
 					mimeType,
 					ext: TelegramUtils.inferDocExtension(document),
+					size: document.size?.toJSNumber(),
 				}),
 			};
 		}
