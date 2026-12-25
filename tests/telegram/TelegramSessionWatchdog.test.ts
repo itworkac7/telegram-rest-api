@@ -1418,10 +1418,12 @@ describe("TelegramSessionWatchdog with the real event handler wrapper", () => {
 		});
 	}
 
-	function wireSession(): { invoke: ReturnType<typeof vi.fn> } {
+	function wireSession(reply: () => Promise<unknown> = () => Promise.reject(revoked())): {
+		invoke: ReturnType<typeof vi.fn>;
+	} {
 		const telegramClient = {
 			connected: true,
-			invoke: vi.fn(() => Promise.reject(revoked())),
+			invoke: vi.fn(reply),
 			updateManager: { state: { pts: 100 } },
 			catchUp: vi.fn(),
 		};
@@ -1431,6 +1433,7 @@ describe("TelegramSessionWatchdog with the real event handler wrapper", () => {
 			getClient: () => telegramClient,
 			isConnected: () => true,
 			isConnectionDead: () => false,
+			destroy: vi.fn(async () => {}),
 		} as never);
 		handler = new EventHandler(telegramClient as never, "42", "wired", (kind, error, requestName) =>
 			(TelegramClientService as unknown as {
@@ -1484,6 +1487,26 @@ describe("TelegramSessionWatchdog with the real event handler wrapper", () => {
 			"SESSION_REVOKED",
 			expect.objectContaining({ trigger: "invoke:messages.SendMessage" }),
 		);
+	});
+
+	it("hands a connected session over to the reconnect after two catch-up replies in a row are lost", async () => {
+		const telegramClient = wireSession(() => new Promise(() => {}));
+		const getDifference = () =>
+			new Api.updates.GetDifference({ pts: 100, date: 1, qts: 0 });
+
+		void telegramClient.invoke(getDifference()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(121_000);
+
+		expect(TelegramClientService.removeFromPool).not.toHaveBeenCalled();
+
+		void telegramClient.invoke(getDifference()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(121_000);
+
+		expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+		const pooledClient = TelegramClientService.getFromPool("wired")!;
+		expect(TelegramClientService.removeFromPool).toHaveBeenCalledWith("wired", pooledClient);
+		expect(pooledClient.destroy).toHaveBeenCalledTimes(1);
+		expect(invalidate).not.toHaveBeenCalled();
 	});
 });
 
@@ -2961,6 +2984,86 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(invalidate).toHaveBeenCalledTimes(1);
 			expect(invalidate).toHaveBeenCalledWith(
 				"unanswered",
+				"ECONNREFUSED",
+				expect.objectContaining({ trigger: "reconnect" }),
+			);
+		});
+	});
+
+	describe("a connected session that reports lost catch-up replies", () => {
+		async function reportLostCatchUps(sessionId: string): Promise<void> {
+			await (watchdog as unknown as {
+				handleReportedProblem: (sessionId: string, kind: string, error: unknown, requestName: string) => Promise<void>;
+			}).handleReportedProblem(
+				sessionId,
+				"catch_up_lost",
+				new Error("Catch-up reply lost 2 times in a row"),
+				"updates.GetDifference",
+			);
+		}
+
+		it("is closed and taken out of the pool with a log line, and the next tick connects a new client and pools it", async () => {
+			const lossy = addPooledSession("lossy");
+			addHealthySessions(2);
+
+			await reportLostCatchUps("lossy");
+
+			expectHandedOverToReconnect("lossy");
+			expect(pooledSessionIds.has("lossy")).toBe(false);
+			expect(console.warn).toHaveBeenCalledWith(
+				`[Watchdog] Session=${TelegramUtils.hashSession("lossy").slice(0, 12)} lost 2 catch-up replies in a row — rebuilding the connection`,
+			);
+			expect(createCallsOf("lossy")).toBe(0);
+
+			await tickNow();
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(lossy.connect).toHaveBeenCalledTimes(1);
+			expect(TelegramClientService.addToPool).toHaveBeenCalledWith("lossy", lossy.client, "user-lossy");
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("is left alone while it is being reconnected", async () => {
+			const reconnecting = addDeadSession("reconnecting");
+			connectNeverSettles(reconnecting);
+			addHealthySessions(2);
+			await tickNow();
+
+			await reportLostCatchUps("reconnecting");
+
+			expect(TelegramClientService.removeFromPool).not.toHaveBeenCalled();
+			expect(reconnecting.destroy).not.toHaveBeenCalled();
+		});
+
+		it("goes through the reconnect attempts when the new client fails to connect, and is ended only by the third", async () => {
+			const lossy = addPooledSession("lossy");
+			failToConnect(lossy);
+			addHealthySessions(2);
+
+			await reportLostCatchUps("lossy");
+
+			expect(invalidate).not.toHaveBeenCalled();
+
+			await tickNow();
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(reconnectingNotices("lossy")).toHaveLength(1);
+
+			await tickEveryMinute(1);
+
+			expect(createCallsOf("lossy")).toBe(1);
+
+			await tickEveryMinute(1);
+
+			expect(createCallsOf("lossy")).toBe(2);
+			expect(invalidate).not.toHaveBeenCalled();
+
+			await tickEveryMinute(2);
+
+			expect(createCallsOf("lossy")).toBe(3);
+			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith(
+				"lossy",
 				"ECONNREFUSED",
 				expect.objectContaining({ trigger: "reconnect" }),
 			);

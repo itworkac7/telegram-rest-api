@@ -1,7 +1,11 @@
 import { Api } from "teleproto";
 import { eq, and, inArray, isNull } from "drizzle-orm";
 import { TelegramClientService } from "./TelegramClientService";
-import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
+import {
+	TelegramUtils,
+	LOST_CATCH_UP_REPLIES_BEFORE_REBUILD,
+	type SessionProblemKind,
+} from "./TelegramUtils";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { SessionStatus } from "../database/constants/SessionStatus";
 import { SessionCallbackService } from "../services/SessionCallbackService";
@@ -241,6 +245,15 @@ export class TelegramSessionWatchdog {
 		const trigger = SessionEndTrigger.invoke(requestName);
 		try {
 			await this.runOncePerSession(sessionId, async () => {
+				if (kind === "catch_up_lost") {
+					if (this.isReconnecting(sessionId)) return;
+					console.warn(
+						`[Watchdog] Session=${TelegramUtils.hashSession(sessionId).slice(0, 12)} lost ${LOST_CATCH_UP_REPLIES_BEFORE_REBUILD} catch-up replies in a row — rebuilding the connection`,
+					);
+					// The next tick's revive pass reconnects it with a fresh client and its back-off.
+					await this.handOverToReconnect(sessionId, client);
+					return;
+				}
 				if (kind === "frozen") {
 					await TelegramClientService.invalidate(
 						sessionId,

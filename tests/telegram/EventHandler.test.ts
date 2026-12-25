@@ -10,6 +10,8 @@ import { MessageRoute } from "../../src/routes/message/MessageRoute";
 import { DatabaseClient } from "../../src/database/DatabaseClient";
 import { DeliveryDispatcher } from "../../src/services/DeliveryDispatcher";
 import { EventHandler } from "../../src/telegram/EventHandler";
+import { TelegramClientService } from "../../src/telegram/TelegramClientService";
+import { TelegramSessionWatchdog } from "../../src/telegram/TelegramSessionWatchdog";
 import { S3UploadService } from "../../src/services/S3UploadService";
 import { UpdatePositionStore, type UpdateManagerInternals } from "../../src/telegram/UpdatePositionStore";
 
@@ -483,19 +485,31 @@ function createOfflineClient(
 	respond: (request: unknown, requestNumber: number) => unknown,
 ): OfflineClient {
 	const client = new TelegramClient(new StringSession(""), 1, "hash", {});
+	const requests = attachOfflineSender(client, respond);
+	const updateManager = client.updateManager as unknown as {
+		state: unknown;
+		globalPts: { init: (pts: number) => void };
+	};
+	updateManager.state = { pts: 100, qts: 0, date: 1, seq: 0 };
+	updateManager.globalPts.init(100);
+	return { client, requests };
+}
+
+function attachOfflineSender(
+	client: TelegramClient,
+	respond: (request: unknown, requestNumber: number) => unknown,
+): unknown[] {
 	const requests: unknown[] = [];
 	const internals = client as unknown as {
 		_sender: unknown;
 		_selfInputPeer: unknown;
 		_connectedDeferred: { resolve: () => void };
-		updateManager: {
-			start: () => void;
-			state: unknown;
-			globalPts: { init: (pts: number) => void };
-		};
+		updateManager: { start: () => void };
 	};
 	internals._sender = {
 		userDisconnected: false,
+		isConnected: () => true,
+		disconnect: async () => {},
 		addStateToQueue: (state: {
 			request: unknown;
 			resolve: (value: unknown) => void;
@@ -514,9 +528,7 @@ function createOfflineClient(
 	});
 	internals._connectedDeferred.resolve();
 	internals.updateManager.start();
-	internals.updateManager.state = { pts: 100, qts: 0, date: 1, seq: 0 };
-	internals.updateManager.globalPts.init(100);
-	return { client, requests };
+	return requests;
 }
 
 function incomingShortMessage(pts: number): Api.UpdateShortMessage {
@@ -537,8 +549,11 @@ const emptyDialogs = new Api.messages.Dialogs({
 	users: [],
 });
 
-async function startHandler(client: TelegramClient): Promise<EventHandler> {
-	const handler = new EventHandler(client, "7920216818", "session-1");
+async function startHandler(
+	client: TelegramClient,
+	reportSessionProblem: ConstructorParameters<typeof EventHandler>[3] = vi.fn(),
+): Promise<EventHandler> {
+	const handler = new EventHandler(client, "7920216818", "session-1", reportSessionProblem);
 	const started = handler.start();
 	await vi.advanceTimersByTimeAsync(5000);
 	await started;
@@ -710,6 +725,76 @@ describe("catch-up deadline", () => {
 		await vi.advanceTimersByTimeAsync(125_000);
 
 		expect(warnSpy).toHaveBeenCalledTimes(2);
+		handler.stop();
+	});
+
+	it("reports a lost catch-up after the second reply in a row is lost, not after the first", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const reportSessionProblem = vi.fn();
+		const { client } = createOfflineClient((request) =>
+			request instanceof Api.updates.GetDifference ? new Promise(() => {}) : emptyDialogs,
+		);
+		const handler = await startHandler(client, reportSessionProblem);
+
+		void client.updateManager.catchUp();
+		await vi.advanceTimersByTimeAsync(121_000);
+
+		expect(reportSessionProblem).not.toHaveBeenCalled();
+
+		await vi.advanceTimersByTimeAsync(124_000);
+
+		expect(reportSessionProblem).toHaveBeenCalledTimes(1);
+		expect(reportSessionProblem).toHaveBeenCalledWith(
+			"catch_up_lost",
+			expect.objectContaining({ message: "Catch-up reply lost 2 times in a row" }),
+			"updates.GetDifference",
+		);
+		handler.stop();
+	});
+
+	it("starts counting lost catch-up replies again after a reply arrives in time", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const reportSessionProblem = vi.fn();
+		const { client, requests } = createOfflineClient((request) => {
+			if (!(request instanceof Api.updates.GetDifference)) return emptyDialogs;
+			return catchUpRequests(requests).length === 2
+				? new Api.updates.DifferenceEmpty({ date: 2, seq: 0 })
+				: new Promise(() => {});
+		});
+		const handler = await startHandler(client, reportSessionProblem);
+
+		void client.updateManager.catchUp();
+		await vi.advanceTimersByTimeAsync(140_000);
+		void client.updateManager.catchUp();
+		await vi.advanceTimersByTimeAsync(121_000);
+
+		expect(catchUpRequests(requests).length).toBeGreaterThanOrEqual(3);
+		expect(reportSessionProblem).not.toHaveBeenCalled();
+		handler.stop();
+	});
+
+	it("reports again after two more lost catch-up replies following a report", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const reportSessionProblem = vi.fn();
+		const { client } = createOfflineClient((request) =>
+			request instanceof Api.updates.GetDifference ? new Promise(() => {}) : emptyDialogs,
+		);
+		const handler = await startHandler(client, reportSessionProblem);
+
+		void client.updateManager.catchUp();
+		await vi.advanceTimersByTimeAsync(365_000);
+
+		expect(reportSessionProblem).toHaveBeenCalledTimes(1);
+
+		await vi.advanceTimersByTimeAsync(125_000);
+
+		expect(reportSessionProblem).toHaveBeenCalledTimes(2);
 		handler.stop();
 	});
 
@@ -1530,6 +1615,93 @@ describe("update position", () => {
 		);
 		expect(catchUps.map((request) => request.pts)).toEqual([40]);
 		handler.stop();
+	});
+
+	it("fetches a message missed before the rebuild from the stored position after two lost catch-up replies", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("TELEGRAM_API_ID", "1");
+		vi.stubEnv("TELEGRAM_API_HASH", "hash");
+		vi.stubEnv("SERVER_NAME", "test-server");
+		vi.stubEnv("WATCHDOG_INTERVAL_SECONDS", "60");
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const persisted = spyOnPersist();
+		let stored = { pts: 100, qts: 0, date: 1, seq: 0, channels: {} };
+		vi.mocked(UpdatePositionStore.load).mockImplementation(async () => stored);
+		vi.mocked(UpdatePositionStore.save).mockImplementation(async (_sessionId, position) => {
+			stored = position as typeof stored;
+		});
+		vi.spyOn(DatabaseClient, "getInstance").mockReturnValue({
+			execute: async () => [
+				{ id: 7n, session_id: "", telegram_user_id: "42", callback_url: null, status: "active", disconnect_reason: null },
+			],
+		} as never);
+
+		let serverPts = 100;
+		let firstClientLosesCatchUps = false;
+		const connections: { client: TelegramClient; requests: unknown[] }[] = [];
+		const answer = (request: unknown, connection: number): unknown => {
+			const state = new Api.updates.State({ pts: serverPts, qts: 0, date: 1, seq: 0, unreadCount: 0 });
+			if (request instanceof Api.updates.GetState) return state;
+			if (!(request instanceof Api.updates.GetDifference)) return emptyDialogs;
+			if (connection === 0 && firstClientLosesCatchUps) return new Promise(() => {});
+			if (request.pts >= serverPts) return new Api.updates.DifferenceEmpty({ date: 1, seq: 0 });
+			return new Api.updates.Difference({
+				newMessages: [
+					new Api.Message({ id: serverPts, peerId: new Api.PeerUser({ userId: bigInt(5) }), message: "missed", date: 1 }),
+				],
+				newEncryptedMessages: [],
+				otherUpdates: [],
+				chats: [],
+				users: [],
+				state,
+			});
+		};
+		vi.spyOn(TelegramClient.prototype, "connect").mockImplementation(async function (this: TelegramClient) {
+			const connection = connections.length;
+			connections.push({
+				client: this,
+				requests: attachOfflineSender(this, (request) => answer(request, connection)),
+			});
+			// The library does this on connect: a client without a position starts at the server's current one.
+			await this.updateManager.ensureState();
+			return true;
+		});
+		const catchUpPositions = (connection: number) =>
+			connections[connection].requests
+				.filter((request): request is Api.updates.GetDifference => request instanceof Api.updates.GetDifference)
+				.map((request) => request.pts);
+
+		const watchdog = new TelegramSessionWatchdog();
+		try {
+			const service = TelegramClientService.create("");
+			await service.connect();
+			TelegramClientService.addToPool("", service, "42");
+			watchdog.start();
+			await vi.advanceTimersByTimeAsync(10_000);
+
+			serverPts = 101;
+			connections[0].client.updateManager.onUpdates(incomingShortMessage(101));
+			await vi.advanceTimersByTimeAsync(10);
+			expect(stored.pts).toBe(101);
+			expect(persisted).toHaveLength(1);
+
+			serverPts = 102;
+			firstClientLosesCatchUps = true;
+			await vi.advanceTimersByTimeAsync(6 * 60_000);
+
+			expect(catchUpPositions(0)).toEqual([100, 101, 101]);
+			expect(connections).toHaveLength(2);
+			expect(TelegramClientService.getFromPool("")?.getClient()).toBe(connections[1].client);
+			expect(catchUpPositions(1)).toEqual([101]);
+			expect(persisted).toHaveLength(2);
+			expect(persisted[1]).toMatchObject({ message: { id: 102, message: "missed" } });
+		} finally {
+			watchdog.stop();
+			const pooled = TelegramClientService.getFromPool("");
+			if (pooled) TelegramClientService.removeFromPool("", pooled);
+			vi.unstubAllEnvs();
+		}
 	});
 });
 

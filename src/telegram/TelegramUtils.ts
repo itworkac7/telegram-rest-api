@@ -96,7 +96,9 @@ async function buildMentionEntity(
 	});
 }
 
-export type SessionProblemKind = "logged_out" | "frozen";
+export type SessionProblemKind = "logged_out" | "frozen" | "catch_up_lost";
+
+export const LOST_CATCH_UP_REPLIES_BEFORE_REBUILD = 2;
 
 export class TelegramUtils {
 	static loggableErrorMessage(error: unknown): string {

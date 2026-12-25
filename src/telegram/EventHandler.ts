@@ -9,7 +9,11 @@ import { eq, and } from "drizzle-orm";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { DeliveryDispatcher } from "../services/DeliveryDispatcher";
 import { S3UploadService } from "../services/S3UploadService";
-import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
+import {
+	TelegramUtils,
+	LOST_CATCH_UP_REPLIES_BEFORE_REBUILD,
+	type SessionProblemKind,
+} from "./TelegramUtils";
 import { telegramSessions, messages, type UpdatePosition } from "../database/schema";
 import { UpdatePositionStore, type UpdateManagerInternals } from "./UpdatePositionStore";
 
@@ -128,6 +132,7 @@ export class EventHandler {
 	private saving: Promise<void> | null = null;
 	private saveAgain = false;
 	private stopped = false;
+	private consecutiveLostCatchUps = 0;
 
 	constructor(
 		client: TelegramClient,
@@ -413,7 +418,9 @@ export class EventHandler {
 				return reply;
 			}
 			return new Promise((resolve, reject) => {
+				let lost = false;
 				const timer = setTimeout(() => {
+					lost = true;
 					const lastLoggedAt = this.lostReplyLoggedAt.get(request.className);
 					if (
 						lastLoggedAt === undefined ||
@@ -425,9 +432,11 @@ export class EventHandler {
 						);
 					}
 					reject(new Error("Catch-up reply lost"));
+					this.countLostCatchUp(request);
 				}, CATCH_UP_DEADLINE_MS);
 				reply
 					.then((result) => {
+						if (!lost) this.consecutiveLostCatchUps = 0;
 						if (
 							result instanceof Api.updates.DifferenceTooLong ||
 							result instanceof Api.updates.ChannelDifferenceTooLong
@@ -439,6 +448,25 @@ export class EventHandler {
 					.finally(() => clearTimeout(timer));
 			});
 		}) as TelegramClient["invoke"];
+	}
+
+	private countLostCatchUp(request: Api.AnyRequest): void {
+		this.consecutiveLostCatchUps += 1;
+		if (this.consecutiveLostCatchUps < LOST_CATCH_UP_REPLIES_BEFORE_REBUILD) return;
+
+		const count = this.consecutiveLostCatchUps;
+		this.consecutiveLostCatchUps = 0;
+		try {
+			this.reportSessionProblem(
+				"catch_up_lost",
+				new Error(`Catch-up reply lost ${count} times in a row`),
+				request.className,
+			);
+		} catch (reportError) {
+			console.warn(
+				`[EventHandler] Reporting a session problem failed for user ${this.telegramUserId}: ${reportError instanceof Error ? reportError.message : reportError}`,
+			);
+		}
 	}
 
 	/**
