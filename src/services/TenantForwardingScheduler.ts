@@ -1,6 +1,6 @@
-import { eq, and, notInArray } from "drizzle-orm";
+import { eq, and, inArray, notInArray } from "drizzle-orm";
 import { DatabaseClient } from "../database/DatabaseClient";
-import { DeliveryDispatcher } from "./DeliveryDispatcher";
+import { DeliveryDispatcher, notStranded } from "./DeliveryDispatcher";
 import { messages, telegramSessions } from "../database/schema";
 import { SessionStatus } from "../database/constants/SessionStatus";
 
@@ -19,12 +19,15 @@ const SERVER_NAME = process.env.SERVER_NAME ?? "";
  * deliverable but whose chain is idle, which happens when:
  *
  *  - a failed delivery's retry back-off (`next_delivery_attempt_at`) expires
+ *  - a `delivery_failed` message is replayed: each tick sets those of active
+ *    sessions back to `downloaded`, and the replayed POST tells whether the
+ *    tenant is reachable again
  *  - the process restarts with a backlog persisted from before the restart
  *  - a wake was lost for any reason (defence in depth)
  *
- * Each tick is a single discovery query plus O(1) wake calls — no HTTP and
- * no per-message work — so the interval can stay long (default 30s) without
- * affecting normal delivery latency.
+ * Each tick is one replay UPDATE and one discovery query plus O(1) wake
+ * calls — no HTTP and no per-message work — so the interval can stay long
+ * (default 30s) without affecting normal delivery latency.
  */
 export class TenantForwardingScheduler {
 	private timer: NodeJS.Timeout | null = null;
@@ -56,6 +59,39 @@ export class TenantForwardingScheduler {
 
 		try {
 			const db = DatabaseClient.getInstance();
+
+			const replayed = await db.execute((d) =>
+				d
+					.update(messages)
+					.set({
+						status: "downloaded",
+						delivery_retry_count: 0,
+						next_delivery_attempt_at: null,
+						delivery_failed_at: null,
+						updated_at: new Date(),
+					})
+					.where(
+						and(
+							eq(messages.status, "delivery_failed"),
+							notStranded(),
+							inArray(
+								messages.session_id,
+								d
+									.select({ id: telegramSessions.id })
+									.from(telegramSessions)
+									.where(
+										and(
+											eq(telegramSessions.server_name, SERVER_NAME),
+											eq(telegramSessions.status, SessionStatus.ACTIVE),
+										),
+									),
+							),
+						),
+					),
+			);
+			if (replayed.rowCount) {
+				console.log(`[ForwardingSweeper] Replayed ${replayed.rowCount} failed messages`);
+			}
 
 			const rows = await db.execute((d) =>
 				d

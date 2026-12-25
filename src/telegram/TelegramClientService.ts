@@ -7,8 +7,9 @@ import { DatabaseClient } from "../database/DatabaseClient";
 import { SessionStatus } from "../database/constants/SessionStatus";
 import { TelegramClientInterface } from "./interface/Telegram";
 import { SessionCallbackService } from "../services/SessionCallbackService";
+import { DeliveryDispatcher } from "../services/DeliveryDispatcher";
 import { SessionDisconnectReason } from "./SessionDisconnectReason";
-import { messages, telegramSessions, tenantMessageState } from "../database/schema";
+import { telegramSessions, tenantMessageState } from "../database/schema";
 import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 import { TelegramLogger } from "./TelegramLogger";
 
@@ -206,10 +207,11 @@ export class TelegramClientService implements TelegramClientInterface {
 
 	/**
 	 * Ends an active session: marks its row `disconnecting` with the reason,
-	 * takes it out of the pool, tells Chat-X once, then logs out from Telegram
-	 * (only when it was pooled), closes the client and deletes its queued
-	 * messages. The row is kept and becomes `disconnected` when Chat-X accepts
-	 * the callback; until then the watchdog sends the callback again.
+	 * takes it out of the pool, delivers its undelivered messages and then
+	 * tells Chat-X once, then logs out from Telegram (only when it was pooled)
+	 * and closes the client. The row and its undelivered messages are kept;
+	 * the row becomes `disconnected` when Chat-X accepts the end notice, and
+	 * until then the watchdog tries the delivery and the notice again.
 	 *
 	 * Returns `false` if no active session matches on this server, so callers
 	 * can distinguish between a valid end and an invalid/foreign/ended session.
@@ -259,6 +261,7 @@ export class TelegramClientService implements TelegramClientInterface {
 		try {
 			await TelegramClientService.notifySessionEnded(
 				sessionId,
+				endedRow.id,
 				endedRow.callback_url,
 				endedRow.telegram_user_id,
 				reason,
@@ -289,9 +292,6 @@ export class TelegramClientService implements TelegramClientInterface {
 		}
 
 		await db.execute((database) =>
-			database.delete(messages).where(eq(messages.session_id, endedRow.id)),
-		);
-		await db.execute((database) =>
 			database
 				.delete(tenantMessageState)
 				.where(eq(tenantMessageState.session_id, endedRow.id)),
@@ -302,10 +302,18 @@ export class TelegramClientService implements TelegramClientInterface {
 
 	static async notifySessionEnded(
 		sessionId: string,
+		sessionRowId: bigint,
 		callbackUrl: string,
 		telegramUserId: string,
 		reason: string,
 	): Promise<boolean> {
+		// echo-hub drops messages of a channel the end notice has disconnected.
+		if (callbackUrl && !(await DeliveryDispatcher.flush(sessionRowId, callbackUrl))) {
+			console.warn(
+				`[Session] End notice for session id=${sessionRowId} waits for its undelivered messages`,
+			);
+			return false;
+		}
 		const userLoggedOut = reason === SessionDisconnectReason.LOGOUT;
 		const accepted = callbackUrl
 			? await SessionCallbackService.notify(

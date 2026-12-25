@@ -823,6 +823,7 @@ export class TelegramSessionWatchdog {
 					session,
 					sent: TelegramClientService.notifySessionEnded(
 						session.session_id,
+						session.id,
 						session.callback_url,
 						session.telegram_user_id,
 						session.disconnect_reason as string,

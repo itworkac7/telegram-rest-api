@@ -734,6 +734,7 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 			expect(TelegramClientService.notifySessionEnded).toHaveBeenCalledTimes(1);
 			expect(TelegramClientService.notifySessionEnded).toHaveBeenCalledWith(
 				"ended",
+				1n,
 				"https://example.com/ended",
 				"user-ended",
 				"SESSION_REVOKED",
