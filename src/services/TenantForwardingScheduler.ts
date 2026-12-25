@@ -1,6 +1,6 @@
 import { eq, and, inArray, notInArray } from "drizzle-orm";
 import { DatabaseClient } from "../database/DatabaseClient";
-import { DeliveryDispatcher, notStranded } from "./DeliveryDispatcher";
+import { DeliveryDispatcher, awaitsReplay } from "./DeliveryDispatcher";
 import { messages, telegramSessions } from "../database/schema";
 import { SessionStatus } from "../database/constants/SessionStatus";
 
@@ -20,8 +20,8 @@ const SERVER_NAME = process.env.SERVER_NAME ?? "";
  *
  *  - a failed delivery's retry back-off (`next_delivery_attempt_at`) expires
  *  - a `delivery_failed` message is replayed: each tick sets those of active
- *    sessions back to `downloaded`, and the replayed POST tells whether the
- *    tenant is reachable again
+ *    sessions back to `downloaded` (except rows refused with a 4xx), and the
+ *    replayed POST tells whether the tenant is reachable again
  *  - the process restarts with a backlog persisted from before the restart
  *  - a wake was lost for any reason (defence in depth)
  *
@@ -72,8 +72,7 @@ export class TenantForwardingScheduler {
 					})
 					.where(
 						and(
-							eq(messages.status, "delivery_failed"),
-							notStranded(),
+							awaitsReplay(),
 							inArray(
 								messages.session_id,
 								d
