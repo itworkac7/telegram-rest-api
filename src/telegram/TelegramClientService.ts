@@ -208,9 +208,10 @@ export class TelegramClientService implements TelegramClientInterface {
 	/**
 	 * Ends an active session: marks its row `disconnecting` with the reason,
 	 * takes it out of the pool, tells Chat-X once, then logs out from Telegram
-	 * (only when it was pooled), closes the client and deletes its queued
-	 * messages. The row is kept and becomes `disconnected` when Chat-X accepts
-	 * the callback; until then the watchdog sends the callback again.
+	 * (only when it was pooled, and Chat-X accepted the notice or the reason is
+	 * `logout`), closes the client and deletes its queued messages. The row is
+	 * kept and becomes `disconnected` when Chat-X accepts the callback; until
+	 * then the watchdog sends the callback again.
 	 *
 	 * Returns `false` if no active session matches on this server, so callers
 	 * can distinguish between a valid end and an invalid/foreign/ended session.
@@ -257,8 +258,9 @@ export class TelegramClientService implements TelegramClientInterface {
 		const pooledClient = TelegramClientService.pool.get(sessionId);
 		if (pooledClient) TelegramClientService.removeFromPool(sessionId, pooledClient);
 
+		let accepted = false;
 		try {
-			await TelegramClientService.notifySessionEnded(
+			accepted = await TelegramClientService.notifySessionEnded(
 				sessionId,
 				endedRow.callback_url,
 				endedRow.telegram_user_id,
@@ -271,15 +273,21 @@ export class TelegramClientService implements TelegramClientInterface {
 		}
 
 		if (pooledClient) {
-			try {
-				await TelegramUtils.withTimeout(
-					pooledClient.getClient().invoke(new Api.auth.LogOut()),
-					LOGOUT_DEADLINE_MS,
-					"logout timed out",
-				);
-			} catch (error) {
+			if (accepted || reason === SessionDisconnectReason.LOGOUT) {
+				try {
+					await TelegramUtils.withTimeout(
+						pooledClient.getClient().invoke(new Api.auth.LogOut()),
+						LOGOUT_DEADLINE_MS,
+						"logout timed out",
+					);
+				} catch (error) {
+					console.warn(
+						`[Session] Logout not confirmed for user ${endedRow.telegram_user_id}: ${error instanceof Error ? error.message : error}`,
+					);
+				}
+			} else {
 				console.warn(
-					`[Session] Logout not confirmed for user ${endedRow.telegram_user_id}: ${error instanceof Error ? error.message : error}`,
+					`[Session] Logout skipped for user ${endedRow.telegram_user_id}: Chat-X did not accept the end notice`,
 				);
 			}
 			pooledClient.destroy().catch((error) => {

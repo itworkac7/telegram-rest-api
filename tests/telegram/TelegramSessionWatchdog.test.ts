@@ -186,6 +186,13 @@ async function tickAfter(watchdog: TelegramSessionWatchdog, minutes: number) {
 	await runTick(watchdog);
 }
 
+async function stallPastItsReconnect(watchdog: TelegramSessionWatchdog) {
+	await tickAfter(watchdog, 0);
+	await tickAfter(watchdog, 5);
+	await tickAfter(watchdog, 1);
+	await tickAfter(watchdog, 5);
+}
+
 function logLinesContaining(spy: ReturnType<typeof vi.spyOn>, text: string) {
 	return spy.mock.calls.filter(([line]) => String(line).includes(text));
 }
@@ -262,16 +269,23 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it("disconnects a session after five minutes behind the server", async () => {
+	it("reconnects a session after five minutes behind the server instead of ending it", async () => {
 		addSession("stalled", 500, 100);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 4);
-		expect(invalidate).not.toHaveBeenCalled();
+		expect(TelegramClientService.removeFromPool).not.toHaveBeenCalled();
 
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("stalled");
+		expect(notify).not.toHaveBeenCalled();
+		expect(
+			logLinesContaining(
+				warnSpy,
+				"[Watchdog] Session user=user-stalled stopped receiving updates for 300s (local pts=100, server pts=500) — reconnecting once because of a stall",
+			),
+		).toHaveLength(1);
 	});
 
 	it("resets the stall timer when the local position moves", async () => {
@@ -286,7 +300,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("catching-up", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("catching-up");
 	});
 
 	it("skips a session without update state", async () => {
@@ -337,10 +351,10 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 
 		await tickAfter(watchdog, 5);
 
-		expect(invalidate).toHaveBeenCalledWith("probe-failed", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("probe-failed");
 	});
 
-	it("disconnects the one stalled session among healthy ones", async () => {
+	it("reconnects the one stalled session among healthy ones", async () => {
 		addSession("stalled", 500, 100);
 		for (const sessionId of ["healthy-one", "healthy-two", "healthy-three"]) {
 			addSession(sessionId, 100, 100);
@@ -349,8 +363,8 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
 
-		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+		expectHandedOverToReconnect("stalled");
 	});
 
 	it("disconnects nobody when sessions fall behind on different ticks and most are behind", async () => {
@@ -398,7 +412,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it("disconnects a session that is still behind five minutes after the catch-up request", async () => {
+	it("reconnects a session that is still behind five minutes after the catch-up request", async () => {
 		const session = addSession("hung", 500, 100);
 		session.catchUp = vi.fn(() => new Promise<void>(() => {}));
 
@@ -406,7 +420,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 5);
 
 		expect(session.catchUp).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("hung", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("hung");
 	});
 
 	it("notes in the log that the watchdog asks a lagging session to catch up, at most once per ten minutes", async () => {
@@ -433,7 +447,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		pendingLookupFailures = 1;
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("stalled");
 	});
 
 	it("logs no catch-up line for a session that never falls behind", async () => {
@@ -484,22 +498,27 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		const session = addSession("stalled", 500, 100);
 		notify.mockResolvedValue(false);
 
-		await tickAfter(watchdog, 0);
-		await tickAfter(watchdog, 5);
+		await stallPastItsReconnect(watchdog);
+		await tickAfter(watchdog, 1);
 		sessions.delete("stalled");
 		await tickAfter(watchdog, 1);
 		sessions.set("stalled", session);
 		await tickAfter(watchdog, 1);
 		await tickAfter(watchdog, 5);
 
-		expect(logLinesContaining(warnSpy, "stopped receiving updates")).toHaveLength(2);
+		expect(logLinesContaining(warnSpy, "— disconnecting")).toHaveLength(2);
 	});
 
-	it("ends a stalled session through invalidate and sends no callback of its own", async () => {
+	it("ends a session still stalled five minutes after its stall reconnect through invalidate and sends no callback of its own", async () => {
 		addSession("stalled", 500, 100);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
+		await tickAfter(watchdog, 1);
+		await tickAfter(watchdog, 4);
+		expect(invalidate).not.toHaveBeenCalled();
+
+		await tickAfter(watchdog, 1);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
@@ -509,8 +528,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 	it("ends a stalled session with the stalled reason and trigger and no failing time", async () => {
 		addSession("stalled", 500, 100);
 
-		await tickAfter(watchdog, 0);
-		await tickAfter(watchdog, 5);
+		await stallPastItsReconnect(watchdog);
 
 		const [, reason, endDetails] = invalidate.mock.calls[0];
 		expect(reason).toBe("receiving_updates_stalled");
@@ -522,12 +540,99 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		addSession("stalled", 500, 100);
 		notify.mockResolvedValue(false);
 
-		await tickAfter(watchdog, 0);
-		await tickAfter(watchdog, 5);
+		await stallPastItsReconnect(watchdog);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 		expect(notify).not.toHaveBeenCalled();
+	});
+
+	describe("a stalled session whose reconnect pools a fresh client", () => {
+		const unpooledSessionIds = new Set<string>();
+
+		beforeEach(() => {
+			unpooledSessionIds.clear();
+			vi.mocked(TelegramClientService.getPooledSessionIds).mockImplementation(() =>
+				[...sessions.keys()].filter((sessionId) => !unpooledSessionIds.has(sessionId)),
+			);
+			vi.mocked(TelegramClientService.getFromPool).mockImplementation((sessionId: string) =>
+				unpooledSessionIds.has(sessionId) ? undefined : (sessions.get(sessionId)?.client as never),
+			);
+			vi.mocked(TelegramClientService.removeFromPool).mockImplementation((sessionId) => {
+				unpooledSessionIds.add(sessionId);
+				return true;
+			});
+			vi.mocked(TelegramClientService.addToPool).mockImplementation((sessionId) => {
+				unpooledSessionIds.delete(sessionId);
+			});
+		});
+
+		afterEach(() => {
+			vi.mocked(TelegramClientService.addToPool).mockReset();
+			vi.mocked(TelegramClientService.removeFromPool).mockReset();
+		});
+
+		it("pools the session again on the first confirmed stall without ending it or telling Chat-X", async () => {
+			const session = addSession("stalled", 500, 100);
+
+			await tickAfter(watchdog, 0);
+			await tickAfter(watchdog, 5);
+			await flushReconnects();
+
+			expect(session.connect).toHaveBeenCalled();
+			expect(TelegramClientService.addToPool).toHaveBeenCalledWith("stalled", session.client, "user-stalled");
+			expect(TelegramClientService.getPooledSessionIds()).toContain("stalled");
+			expect(invalidate).not.toHaveBeenCalled();
+			expect(notify).not.toHaveBeenCalled();
+			expect(logLinesContaining(warnSpy, "user=user-stalled stopped receiving updates")).toEqual([
+				[expect.stringContaining("because of a stall")],
+			]);
+		});
+
+		it("keeps a session that receives an update after the reconnect and reconnects it again on a later stall", async () => {
+			const session = addSession("recovered", 500, 100);
+
+			await tickAfter(watchdog, 0);
+			await tickAfter(watchdog, 5);
+			session.localPosition = 500;
+			await tickAfter(watchdog, 1);
+			session.localPosition = 501;
+			session.serverPosition = 501;
+			await tickAfter(watchdog, 1);
+			session.serverPosition = 900;
+			await tickAfter(watchdog, 1);
+			await tickAfter(watchdog, 5);
+			await flushReconnects();
+
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(2);
+			expect(TelegramClientService.getPooledSessionIds()).toContain("recovered");
+			expect(invalidate).not.toHaveBeenCalled();
+			expect(notify).not.toHaveBeenCalled();
+		});
+
+		it("ends a session whose fresh client starts level with the server but then stalls without receiving an update", async () => {
+			const session = addSession("synced", 500, 100);
+
+			await tickAfter(watchdog, 0);
+			await tickAfter(watchdog, 5);
+			session.localPosition = 500;
+			await tickAfter(watchdog, 1);
+			session.serverPosition = 900;
+			await tickAfter(watchdog, 1);
+			await tickAfter(watchdog, 5);
+
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith("synced", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		});
+
+		it("ends a session that is still behind five minutes after the reconnect", async () => {
+			addSession("stuck", 500, 100);
+
+			await stallPastItsReconnect(watchdog);
+
+			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith("stuck", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		});
 	});
 
 	it("does nothing but log when most sessions are behind", async () => {
@@ -1137,7 +1242,7 @@ describe("TelegramSessionWatchdog tick errors", () => {
 		invalidate.mockRejectedValue(databaseFailure(sessionString));
 		watchdog.start();
 
-		await vi.advanceTimersByTimeAsync(7 * 60_000);
+		await vi.advanceTimersByTimeAsync(13 * 60_000);
 
 		expect(invalidate).toHaveBeenCalled();
 		expect(everythingLogged()).not.toContain(sessionString);
@@ -1616,12 +1721,7 @@ describe("TelegramSessionWatchdog rate limited probes", () => {
 
 		await runTickAfterSeconds(60);
 
-		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith(
-			"limited",
-			"receiving_updates_stalled",
-			expect.objectContaining({ trigger: "stalled" }),
-		);
+		expectHandedOverToReconnect("limited");
 	});
 
 	it("does not take a rate limit answered during the credential reprobe for a credential error", async () => {
@@ -2943,6 +3043,35 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(invalidate).not.toHaveBeenCalled();
 		});
 
+		it("is not rebuilt a second time when the new client loses its replies too, but ended by the stall check", async () => {
+			const lossy = addPooledSession("lossy");
+			lossy.serverPosition = 500;
+			addHealthySessions(2);
+
+			await tickNow();
+			await tickEveryMinute(4);
+			await reportLostCatchUps("lossy");
+			await tickNow();
+			expect(pooledSessionIds.has("lossy")).toBe(true);
+
+			await tickEveryMinute(4);
+			await reportLostCatchUps("lossy");
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+			expect(invalidate).not.toHaveBeenCalled();
+
+			await tickEveryMinute(2);
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith(
+				"lossy",
+				"receiving_updates_stalled",
+				expect.objectContaining({ trigger: "stalled" }),
+			);
+		});
+
 		it("is left alone while it is being reconnected", async () => {
 			const reconnecting = addDeadSession("reconnecting");
 			connectNeverSettles(reconnecting);
@@ -2964,7 +3093,8 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			await reportLostCatchUps("lossy");
 			await tickNow();
 			if (createCallsOf("lossy") === 1) attemptMinutes.push(0);
-			expect(reconnectingNotices("lossy")).toHaveLength(1);
+			expect(reconnectingNotices("lossy")).toHaveLength(0);
+			expect(reconnectFailedNotices("lossy")).toHaveLength(1);
 			for (let minute = 1; minute <= 8; minute++) {
 				const attemptsBefore = createCallsOf("lossy");
 				await tickEveryMinute(1);

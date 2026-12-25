@@ -34,9 +34,12 @@ interface TelegramSessionRecord {
  *    its client is closed and the session is reconnected like a dead one.
  *
  * 2. **Stalled session** — a session is pooled and authorized, but its update
- *    position stays behind the server for several minutes. It is disconnected
- *    so the owner can reconnect, unless most of the pool is behind, which
- *    points to a Telegram issue rather than to one session.
+ *    position stays behind the server for several minutes. It is reconnected
+ *    once with a fresh client, without telling Chat-X; if it stalls again
+ *    before the fresh client has received an update, it is ended. A rebuild
+ *    after lost catch-up replies counts as that one reconnect. Nothing is
+ *    done while most of the pool is behind, which points to a Telegram issue
+ *    rather than to one session.
  *
  * 3. **Session that is not connected** — a session is active in the database
  *    but absent from the pool (e.g. the process crashed and restarted without
@@ -141,6 +144,14 @@ export class TelegramSessionWatchdog {
 		string,
 		{ localPosition: number; stalledSince: number }
 	>();
+
+	/**
+	 * Sessions reconnected because of a stall or lost catch-up replies, with the fresh
+	 * client's first local pts (null until read). A client without a stored position starts
+	 * at the server's pts, so being level proves nothing; only a pts above that first
+	 * reading shows an update arrived.
+	 */
+	private readonly stallReconnectBaselines = new Map<string, number | null>();
 
 	private readonly lastLoggedAt = new Map<string, number>();
 
@@ -251,6 +262,9 @@ export class TelegramSessionWatchdog {
 			await this.runOncePerSession(sessionId, async () => {
 				if (kind === "catch_up_lost") {
 					if (this.isReconnecting(sessionId)) return;
+					// Already reconnected once and nothing arrived since: the stall check ends it.
+					if (this.stallReconnectBaselines.has(sessionId)) return;
+					this.stallReconnectBaselines.set(sessionId, null);
 					console.warn(
 						`[Watchdog] Session=${TelegramUtils.hashSession(sessionId).slice(0, 12)} lost ${LOST_CATCH_UP_REPLIES_BEFORE_REBUILD} catch-up replies in a row — rebuilding the connection`,
 					);
@@ -567,6 +581,13 @@ export class TelegramSessionWatchdog {
 
 			const client = TelegramClientService.getFromPool(sessionId)?.getClient();
 			const localPosition = client?.updateManager.state?.pts;
+			if (localPosition !== undefined && this.stallReconnectBaselines.has(sessionId)) {
+				const baseline = this.stallReconnectBaselines.get(sessionId);
+				if (baseline === null) this.stallReconnectBaselines.set(sessionId, localPosition);
+				else if (baseline !== undefined && localPosition > baseline) {
+					this.stallReconnectBaselines.delete(sessionId);
+				}
+			}
 			if (localPosition === undefined || serverPosition <= localPosition) {
 				this.stallTrackers.delete(sessionId);
 				continue;
@@ -638,6 +659,17 @@ export class TelegramSessionWatchdog {
 				continue;
 			}
 
+			if (!this.stallReconnectBaselines.has(stalled.sessionId)) {
+				this.stallReconnectBaselines.set(stalled.sessionId, null);
+				this.stallTrackers.delete(stalled.sessionId);
+				console.warn(
+					`[Watchdog] Session user=${info.telegram_user_id} stopped receiving updates for ${stalled.stalledForSeconds}s (local pts=${stalled.localPosition}, server pts=${stalled.serverPosition}) — reconnecting once because of a stall`,
+				);
+				const client = TelegramClientService.getFromPool(stalled.sessionId);
+				if (client) await this.handOverToReconnect(stalled.sessionId, client);
+				continue;
+			}
+
 			this.logAtMostEvery(
 				`stalled:${stalled.sessionId}`,
 				REPEATED_LOG_INTERVAL_MS,
@@ -649,6 +681,7 @@ export class TelegramSessionWatchdog {
 				SessionDisconnectReason.RECEIVING_UPDATES_STALLED,
 				{ trigger: SessionEndTrigger.STALLED },
 			);
+			this.stallReconnectBaselines.delete(stalled.sessionId);
 		}
 	}
 
@@ -787,6 +820,9 @@ export class TelegramSessionWatchdog {
 		for (const sessionId of this.lastReconnectStartedAt.keys()) {
 			if (!activeSessionIds.has(sessionId)) this.lastReconnectStartedAt.delete(sessionId);
 		}
+		for (const sessionId of this.stallReconnectBaselines.keys()) {
+			if (!activeSessionIds.has(sessionId)) this.stallReconnectBaselines.delete(sessionId);
+		}
 
 		const pooledSessionIds = new Set(TelegramClientService.getPooledSessionIds());
 		const notConnected: TelegramSessionRecord[] = [];
@@ -903,7 +939,11 @@ export class TelegramSessionWatchdog {
 				`[Watchdog] Session id=${session.id} is active in DB but not connected — Reconnecting`,
 			);
 
-			if (session.callback_url && !this.lastEmittedReason.has(sessionId)) {
+			if (
+				session.callback_url &&
+				!this.lastEmittedReason.has(sessionId) &&
+				!this.stallReconnectBaselines.has(sessionId)
+			) {
 				await SessionCallbackService.notify(
 					session.callback_url,
 					"telegram_session_disconnected",

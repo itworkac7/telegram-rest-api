@@ -822,16 +822,17 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 		expect(order.filter((step) => step === "delete")).toHaveLength(2);
 	});
 
-	it("still logs out, closes the client and deletes the queued messages when the end notice cannot be recorded, and answers true", async () => {
+	it("closes the client and deletes the queued messages without a logout when the end notice cannot be recorded, and answers true", async () => {
 		failDisconnectedUpdate = true;
 		const { invoke, destroy } = poolClient();
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
 
 		await expect(
 			TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd),
 		).resolves.toBe(true);
 
-		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(invoke).not.toHaveBeenCalled();
 		expect(destroy).toHaveBeenCalledTimes(1);
 		expect(TelegramClientService.isPooled("session-1")).toBe(false);
 		expect(operations.filter((operation) => operation.kind === "delete")).toHaveLength(2);
@@ -867,6 +868,31 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 		expect([firstResult, secondResult]).toEqual([true, false]);
 		expect(invoke).toHaveBeenCalledTimes(1);
 		expect(SessionCallbackService.notify).toHaveBeenCalledTimes(1);
+	});
+
+	it("sends no logout but closes the client and deletes the queued messages when Chat-X does not accept the end notice", async () => {
+		vi.mocked(SessionCallbackService.notify).mockResolvedValue(false);
+		const { invoke, destroy } = poolClient();
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		await TelegramClientService.invalidate("session-1", "receiving_updates_stalled", probeEnd);
+
+		expect(invoke).not.toHaveBeenCalled();
+		expect(destroy).toHaveBeenCalledTimes(1);
+		expect(operations.filter((operation) => operation.kind === "delete")).toHaveLength(2);
+		expect(warnSpy.mock.calls).toEqual([
+			["[Session] Logout skipped for user 42: Chat-X did not accept the end notice"],
+		]);
+	});
+
+	it("still logs out a session the user logged out of when Chat-X does not accept the end notice", async () => {
+		vi.mocked(SessionCallbackService.notify).mockResolvedValue(false);
+		const { invoke } = poolClient();
+
+		await TelegramClientService.invalidate("session-1", "logout", probeEnd);
+
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(invoke.mock.calls[0][0].className).toBe("auth.LogOut");
 	});
 
 	it("leaves the row disconnecting when Chat-X does not accept the callback", async () => {
