@@ -26,6 +26,7 @@ import {
 import {
 	TelegramUtils,
 	MediaType,
+	PeerType,
 	RawMessageEntity,
 } from "../../telegram/TelegramUtils";
 import { S3UploadService } from "../../services/S3UploadService";
@@ -311,9 +312,6 @@ async function withFileLog(
 	}
 }
 
-const INT64_MIN = bigInt("-9223372036854775808");
-const INT64_MAX = bigInt("9223372036854775807");
-
 /** Telegram's answers to a channel id + access hash pair it does not accept for this account. */
 const ACCESS_HASH_REJECTED = new Set(["CHANNEL_INVALID", "CHANNEL_PRIVATE", "PEER_ID_INVALID"]);
 
@@ -322,12 +320,7 @@ function channelFromAccessHash(
 	channel: string,
 	accessHash: string | undefined,
 ): Api.TypeInputChannel | undefined {
-	// The regexes also keep out forms bigInt parses loosely ("1e5", usernames).
-	if (typeof accessHash !== "string" || !/^-?\d+$/.test(accessHash) || !/^-?\d+$/.test(channel)) {
-		return undefined;
-	}
-	const hash = bigInt(accessHash);
-	if (hash.lesser(INT64_MIN) || hash.greater(INT64_MAX)) return undefined;
+	if (!TelegramUtils.isAccessHash(accessHash) || !/^-?\d+$/.test(channel)) return undefined;
 	return utils.getInputChannel(TelegramUtils.inputPeerChannel(channel, accessHash)) as Api.TypeInputChannel;
 }
 
@@ -481,9 +474,13 @@ export class MessageRoute extends BaseRoute {
 				voices = [],
 				voiceDurations = [],
 				entities: rawEntities,
+				peerType,
+				accessHash,
 			} = request.body as {
 				sessionId: string;
 				peer: string;
+				peerType?: PeerType;
+				accessHash?: string;
 				message?: string;
 				replyToMsgId?: number;
 				topMsgId?: number;
@@ -565,18 +562,9 @@ export class MessageRoute extends BaseRoute {
 							const tc = clientService.getClient();
 							const sent: unknown[] = [];
 
-							// GramJS requires peers to be in its in-memory entity cache.
-							// On a fresh process start the cache is empty; calling getDialogs
-							// populates it. We attempt resolution first (fast path), and only
-							// fetch dialogs if it fails (slow path, once per missing peer).
-							const resolvedPeer = await trace.step("resolve", async () => {
-								try {
-									return await tc.getInputEntity(peer);
-								} catch {
-									await tc.getDialogs({ limit: 200 });
-									return tc.getInputEntity(peer);
-								}
-							});
+							const resolvedPeer = await trace.step("resolve", () =>
+								TelegramUtils.resolveInputPeer(tc, peer, peerType, accessHash),
+							);
 
 							// Mentions in the entities are resolved through Telegram.
 							const entities = rawEntities?.length
@@ -806,9 +794,13 @@ export class MessageRoute extends BaseRoute {
 					msgId,
 					reaction,
 					big = false,
+					peerType,
+					accessHash,
 				} = request.body as {
 					sessionId: string;
 					peer: string;
+					peerType?: PeerType;
+					accessHash?: string;
 					msgId: number;
 					reaction?: string;
 					big?: boolean;
@@ -822,18 +814,19 @@ export class MessageRoute extends BaseRoute {
 				}
 
 				try {
-					const result = await this.withTelegramSession(sessionId, (client) =>
-						client.getClient().invoke(
+					const result = await this.withTelegramSession(sessionId, async (client) => {
+						const tc = client.getClient();
+						return tc.invoke(
 							new Api.messages.SendReaction({
-								peer,
+								peer: await TelegramUtils.resolveInputPeer(tc, peer, peerType, accessHash),
 								msgId,
 								big,
 								...(reaction && {
 									reaction: [new Api.ReactionEmoji({ emoticon: reaction })],
 								}),
 							}),
-						),
-					);
+						);
+					});
 
 					new SuccessResponse(result, "Reaction sent successfully").send(reply);
 				} catch (error: unknown) {
@@ -1114,9 +1107,13 @@ export class MessageRoute extends BaseRoute {
 					noWebpage = false,
 					invertMedia = false,
 					scheduleDate = 0,
+					peerType,
+					accessHash,
 				} = request.body as {
 					sessionId: string;
 					peer: string;
+					peerType?: PeerType;
+					accessHash?: string;
 					id: number;
 					message?: string;
 					media?: string;
@@ -1155,13 +1152,7 @@ export class MessageRoute extends BaseRoute {
 						async (clientService) => {
 							const tc = clientService.getClient();
 
-							let resolvedPeer: Awaited<ReturnType<typeof tc.getInputEntity>>;
-							try {
-								resolvedPeer = await tc.getInputEntity(peer);
-							} catch {
-								await tc.getDialogs({ limit: 200 });
-								resolvedPeer = await tc.getInputEntity(peer);
-							}
+							const resolvedPeer = await TelegramUtils.resolveInputPeer(tc, peer, peerType, accessHash);
 
 							const entities = await TelegramUtils.buildEntities(rawEntities, tc);
 

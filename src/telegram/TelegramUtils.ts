@@ -98,6 +98,22 @@ async function buildMentionEntity(
 
 export type SessionProblemKind = "logged_out" | "frozen";
 
+export type PeerType = "user" | "chat" | "channel";
+
+const INT64_MIN = bigInt("-9223372036854775808");
+const INT64_MAX = bigInt("9223372036854775807");
+
+/** How many dialogs a peer lookup walks before giving up; bounded so a miss cannot run into a flood wait. */
+const DIALOG_WALK_LIMIT = 1000;
+
+export class PeerNotFoundError extends Error {
+	readonly code = 404;
+
+	constructor() {
+		super("PEER_NOT_FOUND: this chat is not among the Telegram account's chats");
+	}
+}
+
 export class TelegramUtils {
 	static loggableErrorMessage(error: unknown): string {
 		if (error instanceof Error && error.cause instanceof Error) return error.cause.message;
@@ -133,6 +149,48 @@ export class TelegramUtils {
 			channelId: bigInt(TelegramUtils.bareChannelId(chatId)),
 			accessHash: bigInt(accessHash),
 		});
+	}
+
+	/** True for a decimal int64; the regex also keeps out forms bigInt parses loosely ("1e5", usernames). */
+	static isAccessHash(value: unknown): value is string {
+		if (typeof value !== "string" || !/^-?\d+$/.test(value)) return false;
+		const hash = bigInt(value);
+		return !hash.lesser(INT64_MIN) && !hash.greater(INT64_MAX);
+	}
+
+	/**
+	 * The input peer for `peer`: built from the stored access hash when there is one, else from the
+	 * entity cache, filled by a bounded dialog walk on a miss.
+	 */
+	static async resolveInputPeer(
+		client: TelegramClient,
+		peer: string,
+		peerType?: PeerType,
+		accessHash?: string,
+	): Promise<Api.TypeInputPeer> {
+		const bare = TelegramUtils.bareChannelId(peer);
+		if (peerType === "chat") return new Api.InputPeerChat({ chatId: bigInt(bare) });
+		if (peerType === "channel" && TelegramUtils.isAccessHash(accessHash)) {
+			return TelegramUtils.inputPeerChannel(bare, accessHash);
+		}
+		if (peerType === "user" && TelegramUtils.isAccessHash(accessHash)) {
+			return new Api.InputPeerUser({ userId: bigInt(bare), accessHash: bigInt(accessHash) });
+		}
+
+		// The library reads a bare positive id as a user, so a channel is looked up by its marked id.
+		const key = peerType === "channel" ? `-100${bare}` : peer;
+		try {
+			return await client.getInputEntity(key);
+		} catch {
+			for await (const dialog of client.iterDialogs({ limit: DIALOG_WALK_LIMIT })) {
+				if (dialog.entity?.id.toString() === bare) break;
+			}
+			try {
+				return await client.getInputEntity(key);
+			} catch {
+				throw new PeerNotFoundError();
+			}
+		}
 	}
 
 	static hashSession(sessionId: string): string {

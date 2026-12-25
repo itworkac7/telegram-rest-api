@@ -286,3 +286,92 @@ describe("TelegramUtils.floodWaitSeconds", () => {
 		},
 	);
 });
+
+describe("TelegramUtils.resolveInputPeer", () => {
+	function peerClient(cached: Map<string, Api.TypeInputPeer>, dialogs: Array<{ id: string; peer: Api.TypeInputPeer }> = []) {
+		const walked: string[] = [];
+		const client = {
+			getInputEntity: vi.fn(async (key: string) => {
+				const hit = cached.get(key);
+				if (!hit) throw new Error(`Could not find the input entity for ${key}`);
+				return hit;
+			}),
+			iterDialogs: vi.fn(async function* () {
+				for (const dialog of dialogs) {
+					walked.push(dialog.id);
+					cached.set(dialog.id, dialog.peer);
+					yield { entity: { id: bigInt(dialog.id.replace(/^-100/, "")) } };
+				}
+			}),
+		};
+		return { client, walked, tc: client as unknown as TelegramClient };
+	}
+
+	it("builds the channel peer from the access hash without a cache lookup", async () => {
+		const { client, tc } = peerClient(new Map());
+
+		const peer = await TelegramUtils.resolveInputPeer(tc, "-1001234", "channel", "-998877");
+
+		expect(peer).toBeInstanceOf(Api.InputPeerChannel);
+		expect((peer as Api.InputPeerChannel).channelId.toString()).toBe("1234");
+		expect((peer as Api.InputPeerChannel).accessHash.toString()).toBe("-998877");
+		expect(client.getInputEntity).not.toHaveBeenCalled();
+	});
+
+	it("builds the user peer from the access hash", async () => {
+		const { client, tc } = peerClient(new Map());
+
+		const peer = await TelegramUtils.resolveInputPeer(tc, "5551", "user", "4242");
+
+		expect(peer).toBeInstanceOf(Api.InputPeerUser);
+		expect((peer as Api.InputPeerUser).userId.toString()).toBe("5551");
+		expect((peer as Api.InputPeerUser).accessHash.toString()).toBe("4242");
+		expect(client.getInputEntity).not.toHaveBeenCalled();
+	});
+
+	it("builds a basic group peer from its id alone", async () => {
+		const { client, tc } = peerClient(new Map());
+
+		const peer = await TelegramUtils.resolveInputPeer(tc, "-777", "chat");
+
+		expect(peer).toBeInstanceOf(Api.InputPeerChat);
+		expect((peer as Api.InputPeerChat).chatId.toString()).toBe("777");
+		expect(client.getInputEntity).not.toHaveBeenCalled();
+	});
+
+	it("looks a channel without a hash up by its marked id", async () => {
+		const cachedPeer = new Api.InputPeerChannel({ channelId: bigInt(1234), accessHash: bigInt(9) });
+		const { client, tc } = peerClient(new Map([["-1001234", cachedPeer]]));
+
+		const peer = await TelegramUtils.resolveInputPeer(tc, "1234", "channel");
+
+		expect(peer).toBe(cachedPeer);
+		expect(client.getInputEntity).toHaveBeenCalledWith("-1001234");
+		expect(client.iterDialogs).not.toHaveBeenCalled();
+	});
+
+	it("walks the dialogs on a cache miss and stops at the peer", async () => {
+		const target = new Api.InputPeerUser({ userId: bigInt(5551), accessHash: bigInt(4242) });
+		const { tc, walked } = peerClient(new Map(), [
+			{ id: "100", peer: new Api.InputPeerUser({ userId: bigInt(100), accessHash: bigInt(1) }) },
+			{ id: "5551", peer: target },
+			{ id: "200", peer: new Api.InputPeerUser({ userId: bigInt(200), accessHash: bigInt(2) }) },
+		]);
+
+		const peer = await TelegramUtils.resolveInputPeer(tc, "5551");
+
+		expect(peer).toBe(target);
+		expect(walked).toEqual(["100", "5551"]);
+	});
+
+	it("throws PEER_NOT_FOUND as a 404 when the walk does not find the peer", async () => {
+		const { client, tc } = peerClient(new Map(), [
+			{ id: "100", peer: new Api.InputPeerUser({ userId: bigInt(100), accessHash: bigInt(1) }) },
+		]);
+
+		const error = await TelegramUtils.resolveInputPeer(tc, "5551").catch((e: unknown) => e);
+
+		expect(error).toMatchObject({ code: 404, message: expect.stringContaining("PEER_NOT_FOUND") });
+		expect(client.iterDialogs).toHaveBeenCalledWith({ limit: 1000 });
+	});
+});

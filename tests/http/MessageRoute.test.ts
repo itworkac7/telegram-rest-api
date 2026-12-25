@@ -230,6 +230,49 @@ describe("POST /messages/SendMessage session guard", () => {
 	});
 });
 
+describe("POST /messages/SendMessage peer from the stored access hash", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("sends to the channel built from the hash when the entity cache is empty after a restart", async () => {
+		const invoke = vi.fn().mockResolvedValue({});
+		const getInputEntity = vi.fn().mockRejectedValue(new Error("Could not find the input entity"));
+		const getDialogs = vi.fn();
+		const iterDialogs = vi.fn();
+		vi.spyOn(TelegramClientService, "isPooled").mockReturnValue(true);
+		vi.spyOn(TelegramClientService, "initialize").mockResolvedValue({
+			captureSentResult: vi.fn(),
+			getClient: () => ({ getInputEntity, getDialogs, iterDialogs, invoke }),
+		} as unknown as TelegramClientService);
+		const app = Fastify();
+		await new MessageRoute().register(app);
+
+		const response = await app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: {
+				sessionId: "session",
+				peer: "-1001234",
+				peerType: "channel",
+				accessHash: "-998877",
+				message: "hello",
+			},
+		});
+		await app.close();
+
+		expect(response.statusCode).toBe(200);
+		const request = invoke.mock.calls[0][0];
+		expect(request).toBeInstanceOf(Api.messages.SendMessage);
+		expect(request.peer).toBeInstanceOf(Api.InputPeerChannel);
+		expect(request.peer.channelId.toString()).toBe("1234");
+		expect(request.peer.accessHash.toString()).toBe("-998877");
+		expect(getInputEntity).not.toHaveBeenCalled();
+		expect(getDialogs).not.toHaveBeenCalled();
+		expect(iterDialogs).not.toHaveBeenCalled();
+	});
+});
+
 describe("POST /messages/SendMessage voice notes", () => {
 	let app: FastifyInstance;
 	const invoke = vi.fn();
