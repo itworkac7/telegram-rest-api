@@ -76,7 +76,7 @@ export class TelegramClientService implements TelegramClientInterface {
 			{
 				// Keep the transport-level connect loop short: the watchdog owns
 				// the retry cadence (it reconnects sessions that are not connected
-				// every two minutes and caps credential retries), so a failed
+				// with growing delays and caps credential retries), so a failed
 				// connect should surface quickly instead of blocking a tick for
 				// 10 × 2s.
 				connectionRetries: 2,

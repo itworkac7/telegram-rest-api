@@ -41,9 +41,10 @@ interface TelegramSessionRecord {
  * 3. **Session that is not connected** — a session is active in the database
  *    but absent from the pool (e.g. the process crashed and restarted without
  *    a full restore) or pooled with a dead connection. It is reconnected in
- *    place at minute 0, 2 and 4, each attempt being a connect plus one probe,
- *    and ended when the third attempt fails, unless most active sessions are
- *    not connected, which points to a network issue. Chat-X is told once when
+ *    place at minute 0, 2, 4, 8, 15, 30 and then every 30 minutes, each
+ *    attempt being a connect plus one probe, and ended at the first attempt
+ *    that fails 24 hours or more after the first failed one, or at once on a
+ *    credential error. Chat-X is told once when
  *    the first attempt fails and once when the session is connected again. A
  *    session already marked disconnecting is not reconnected: only its end
  *    callback is sent again until Chat-X accepts it.
@@ -56,11 +57,16 @@ const REVOKE_AFTER_FAILED_CHECKS = 3;
 
 const MAX_CONCURRENT_RECONNECTS = 10;
 const SLOW_RECONNECT_MS = 3 * 60_000;
-const RECONNECT_RETRY_INTERVAL_MS = 2 * 60_000;
-const REVOKE_AFTER_FAILED_RECONNECTS = 3;
+const RECONNECT_DELAYS_MS = [2, 2, 4, 7, 15, 30].map((minutes) => minutes * 60_000);
+const RECONNECT_GIVE_UP_AFTER_MS = 24 * 60 * 60_000;
 const RECONNECT_ATTEMPT_DEADLINE_MS = 45_000;
 const RECONNECT_TIMEOUT_MESSAGE = `Connection to Telegram timed out after ${RECONNECT_ATTEMPT_DEADLINE_MS / 1000}s`;
 const LIBRARY_RECONNECT_GRACE_MS = 30_000;
+
+/** A count of 0 means only flood waits so far, which wait like the first failure. */
+function reconnectDelayMs(failedAttempts: number): number {
+	return RECONNECT_DELAYS_MS[Math.min(Math.max(failedAttempts, 1), RECONNECT_DELAYS_MS.length) - 1];
+}
 
 const STALL_CONFIRM_MS = 5 * 60_000;
 const TICK_OVERRUN_LOG_INTERVAL_MS = 5 * 60_000;
@@ -128,8 +134,6 @@ export class TelegramSessionWatchdog {
 	private disconnectedSessionIds = new Set<string>();
 
 	private readonly libraryReconnectFirstSeenAt = new Map<string, number>();
-
-	private activeSessionCount = 0;
 
 	private waitingReconnects: TelegramSessionRecord[] = [];
 
@@ -718,8 +722,9 @@ export class TelegramSessionWatchdog {
 	 * to this server. Active ones that are missing from the pool or pooled with
 	 * a dead connection are queued for a reconnect, the one that waited longest
 	 * first, at most {@link MAX_CONCURRENT_RECONNECTS} at a time, not sooner
-	 * than {@link RECONNECT_RETRY_INTERVAL_MS} after their last attempt started
-	 * and without the tick waiting for them. A session marked as reconnecting
+	 * after their last attempt started than {@link reconnectDelayMs} gives for
+	 * their failed attempts so far (2 minutes growing to 30), and without the
+	 * tick waiting for them. A session marked as reconnecting
 	 * that is connected again is reported to Chat-X until Chat-X accepts; a
 	 * disconnecting one only gets its end callback sent again until Chat-X
 	 * accepts.
@@ -775,7 +780,6 @@ export class TelegramSessionWatchdog {
 		const activeRows = activeSessions.filter(
 			(session) => session.status === SessionStatus.ACTIVE,
 		);
-		this.activeSessionCount = activeRows.length;
 		const activeSessionIds = new Set(activeRows.map((session) => session.session_id));
 		for (const sessionId of [...this.failedReconnects.keys()]) {
 			if (!activeSessionIds.has(sessionId)) this.forgetReconnectFailures(sessionId);
@@ -809,7 +813,9 @@ export class TelegramSessionWatchdog {
 				(!pooledClient || pooledClient.isConnectionDead()) &&
 				!this.reconnectingSessions.has(session.session_id) &&
 				!this.isRateLimited(session.session_id) &&
-				(lastStartedAt === undefined || this.tickStartedAt - lastStartedAt >= RECONNECT_RETRY_INTERVAL_MS)
+				(lastStartedAt === undefined ||
+					this.tickStartedAt - lastStartedAt >=
+						reconnectDelayMs(this.failedReconnects.get(session.session_id)?.failedAttempts ?? 0))
 			) {
 				dueForReconnect.push(session);
 			}
@@ -1102,19 +1108,9 @@ export class TelegramSessionWatchdog {
 		reason: string,
 		failedReconnect: { failedAttempts: number; firstFailedAt: number },
 	): Promise<boolean> {
-		if (this.isMostlyFailing(this.disconnectedSessionIds.size, this.activeSessionCount)) {
-			this.logAtMostEvery(
-				"most-reconnects-failed",
-				REPEATED_LOG_INTERVAL_MS,
-				"warn",
-				`[Watchdog] ${this.disconnectedSessionIds.size}/${this.activeSessionCount} sessions failed to reconnect — likely a network issue, skipping eviction`,
-			);
-			return false;
-		}
-
 		failedReconnect.failedAttempts++;
 
-		if (failedReconnect.failedAttempts < REVOKE_AFTER_FAILED_RECONNECTS) {
+		if (Date.now() - failedReconnect.firstFailedAt < RECONNECT_GIVE_UP_AFTER_MS) {
 			return false;
 		}
 
