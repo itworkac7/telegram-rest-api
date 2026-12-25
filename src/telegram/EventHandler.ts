@@ -10,10 +10,13 @@ import { DatabaseClient } from "../database/DatabaseClient";
 import { DeliveryDispatcher } from "../services/DeliveryDispatcher";
 import { S3UploadService } from "../services/S3UploadService";
 import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
-import { telegramSessions, messages } from "../database/schema";
+import { telegramSessions, messages, type UpdatePosition } from "../database/schema";
+import { UpdatePositionStore, type UpdateManagerInternals } from "./UpdatePositionStore";
 
 const INIT_DELAY_MS = 5000;
 const CATCH_UP_DEADLINE_MS = 120_000;
+// Must stay above the 60s rate limit wait that the library sleeps through before it retries a call.
+const READ_PARTICIPANTS_DEADLINE_MS = 120_000;
 const DIALOG_RELOAD_INTERVAL_MS = 10 * 60_000;
 const LOST_REPLY_LOG_INTERVAL_MS = 10 * 60_000;
 const DIALOG_LIMIT = 100;
@@ -121,6 +124,10 @@ export class EventHandler {
 	private readonly dialogReloadStartedAt = new Map<string, number>();
 	private readonly lostReplyLoggedAt = new Map<string, number>();
 	private readonly unresolvedGroupLoggedAt = new Map<string, number>();
+	private readonly persisting = new Set<Promise<void>>();
+	private saving: Promise<void> | null = null;
+	private saveAgain = false;
+	private stopped = false;
 
 	constructor(
 		client: TelegramClient,
@@ -147,10 +154,21 @@ export class EventHandler {
 		this.limitCatchUpDuration();
 		this.reloadDialogsForUnknownSupergroup();
 
+		// Updates the client applied between its connect and this handler went to no handler; fetch them again.
+		const position = await UpdatePositionStore.load(this.sessionId);
+		if (position) {
+			const updateManager = this.updateManager();
+			UpdatePositionStore.seed(updateManager, position);
+			updateManager.recentMessageKeys.clear();
+			updateManager.recentMessageQueue.length = 0;
+			await this.client.catchUp();
+		}
+
 		await this.delay(INIT_DELAY_MS);
 
 		try {
-			await this.client.getDialogs({ limit: DIALOG_LIMIT });
+			const dialogs = await this.client.getDialogs({ limit: DIALOG_LIMIT });
+			this.trackSupergroups(dialogs);
 		} catch {
 			// Non-fatal — events still work if update state is already present
 		}
@@ -159,6 +177,7 @@ export class EventHandler {
 	}
 
 	stop(): void {
+		this.stopped = true;
 		if (this.rawHandler) {
 			this.client.removeEventHandler(this.rawHandler, new Raw({}));
 			this.rawHandler = null;
@@ -173,6 +192,110 @@ export class EventHandler {
 			).resolveChannel = this.originalResolveChannel;
 			this.originalResolveChannel = null;
 		}
+	}
+
+	/** Stops taking updates and saves the position once the updates already taken are stored. */
+	async drain(): Promise<void> {
+		this.stopped = true;
+		await this.saving;
+		if (this.rawHandler) {
+			this.client.removeEventHandler(this.rawHandler, new Raw({}));
+			this.rawHandler = null;
+		}
+		await this.saveNow();
+	}
+
+	private updateManager(): UpdateManagerInternals {
+		return this.client.updateManager as unknown as UpdateManagerInternals;
+	}
+
+	// A supergroup without a tracker would start at its next update's pts and lose the gap before it.
+	private trackSupergroups(dialogs: Awaited<ReturnType<TelegramClient["getDialogs"]>>): void {
+		const updateManager = this.updateManager();
+		for (const dialog of dialogs) {
+			if (
+				!(dialog.entity instanceof Api.Channel) ||
+				!(dialog.dialog instanceof Api.Dialog) ||
+				dialog.dialog.pts === undefined
+			) {
+				continue;
+			}
+			const tracker = updateManager.getOrCreateChannel(dialog.entity.id.toString());
+			if (!tracker.pts.inited()) tracker.pts.init(dialog.dialog.pts);
+		}
+	}
+
+	private track(persist: Promise<void>): Promise<void> {
+		this.persisting.add(persist);
+		const settled = () => this.scheduleSave();
+		persist.then(settled, settled);
+		return persist;
+	}
+
+	private scheduleSave(): void {
+		if (this.stopped) return;
+		if (this.saving) {
+			this.saveAgain = true;
+			return;
+		}
+		this.saving = this.saveNow().finally(() => {
+			this.saving = null;
+			if (this.saveAgain) {
+				this.saveAgain = false;
+				this.scheduleSave();
+			}
+		});
+	}
+
+	private async saveNow(): Promise<void> {
+		const updateManager = this.updateManager();
+		const state = updateManager.state;
+		const position: UpdatePosition | null = state
+			? { pts: state.pts, qts: state.qts, date: state.date, seq: state.seq, channels: {} }
+			: null;
+		for (const [channelId, tracker] of updateManager.channels) {
+			if (position && tracker.pts.inited()) position.channels[channelId] = tracker.pts.current();
+		}
+
+		// The library moves its position before it hands the update to this handler.
+		await new Promise((resolve) => setImmediate(resolve));
+		const persists = [...this.persisting];
+		const results = await Promise.allSettled(persists);
+		for (const persist of persists) this.persisting.delete(persist);
+		if (!position || results.some((result) => result.status === "rejected")) return;
+
+		try {
+			await UpdatePositionStore.save(this.sessionId, position);
+		} catch (error) {
+			console.warn(
+				`[EventHandler] Saving the update position failed for user ${this.telegramUserId}: ${error instanceof Error ? error.message : error}`,
+			);
+		}
+	}
+
+	private reportGap(): void {
+		this.track(this.storeGap()).catch((error) =>
+			console.error("[EventHandler] Error storing an update gap:", error),
+		);
+	}
+
+	private async storeGap(): Promise<void> {
+		const sessionRecord = await this.resolveSessionRecord();
+		if (sessionRecord === null) return;
+
+		await DatabaseClient.getInstance().execute((d) =>
+			d.insert(messages).values({
+				session_id: sessionRecord.id,
+				raw_payload: JSON.stringify({
+					event: "telegram_updates_too_long",
+					sessionHash: this.sessionHash,
+					receiverId: { userId: sessionRecord.telegram_user_id, className: "PeerUser" },
+				}),
+				status: "downloaded",
+				updated_at: new Date(),
+			}),
+		);
+		DeliveryDispatcher.wake(sessionRecord.id);
 	}
 
 	private reloadDialogsForUnknownSupergroup(): void {
@@ -251,6 +374,14 @@ export class EventHandler {
 			return;
 		}
 
+		if (
+			(request instanceof Api.updates.GetDifference ||
+				request instanceof Api.updates.GetChannelDifference) &&
+			TelegramUtils.telegramErrorCode(error) === "PERSISTENT_TIMESTAMP_INVALID"
+		) {
+			this.reportGap();
+		}
+
 		if (request instanceof Api.updates.GetState) return;
 
 		const kind = TelegramUtils.classifySessionError(error);
@@ -295,7 +426,17 @@ export class EventHandler {
 					}
 					reject(new Error("Catch-up reply lost"));
 				}, CATCH_UP_DEADLINE_MS);
-				reply.then(resolve, reject).finally(() => clearTimeout(timer));
+				reply
+					.then((result) => {
+						if (
+							result instanceof Api.updates.DifferenceTooLong ||
+							result instanceof Api.updates.ChannelDifferenceTooLong
+						) {
+							this.reportGap();
+						}
+						resolve(result);
+					}, reject)
+					.finally(() => clearTimeout(timer));
 			});
 		}) as TelegramClient["invoke"];
 	}
@@ -323,7 +464,7 @@ export class EventHandler {
 		context: SentMessageContext,
 	): Promise<void> {
 		for (const update of this.buildSentUpdates(result, context)) {
-			await this.persistUpdate(update).catch((err) =>
+			await this.track(this.persistUpdate(update)).catch((err) =>
 				console.error(
 					"[EventHandler] Error persisting sent message:",
 					err instanceof Error ? err.message : err,
@@ -416,7 +557,16 @@ export class EventHandler {
 			return;
 		}
 
-		this.persistUpdate(update).catch((err) =>
+		// A channel gap inside a getDifference answer reaches the handlers without the library fetching it.
+		if (update instanceof Api.UpdateChannelTooLong) {
+			const channelId = update.channelId.toString();
+			const updateManager = this.updateManager();
+			if (updateManager.channels.get(channelId)?.pts.inited()) {
+				void updateManager.fetchChannelDifference(channelId);
+			}
+		}
+
+		this.track(this.persistUpdate(update)).catch((err) =>
 			console.error("[EventHandler] Error persisting update:", err),
 		);
 	}
@@ -828,8 +978,13 @@ export class EventHandler {
 		}
 
 		try {
-			const result = await this.client.invoke(
-				new Api.messages.GetMessageReadParticipants({ peer, msgId }),
+			// Saving the update position waits for this store, so a lost reply must not hold it forever.
+			const result = await TelegramUtils.withTimeout(
+				this.client.invoke(
+					new Api.messages.GetMessageReadParticipants({ peer, msgId }),
+				),
+				READ_PARTICIPANTS_DEADLINE_MS,
+				"read participants timed out",
 			);
 			return result.map((participant) => ({
 				userId: participant.userId.toString(),

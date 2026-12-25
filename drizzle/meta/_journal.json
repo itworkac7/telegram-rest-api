@@ -15,6 +15,13 @@
       "when": 1795776830329,
       "tag": "0001_icy_martin_li",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798219042720,
+      "tag": "0002_worried_cyclops",
+      "breakpoints": true
     }
   ]
 }

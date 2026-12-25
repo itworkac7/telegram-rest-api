@@ -4,13 +4,19 @@ import { createHash } from "node:crypto";
 import { Api, errors, TelegramClient } from "teleproto";
 import { LogLevel } from "teleproto/extensions/Logger";
 import { StringSession } from "teleproto/sessions";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChannelRoute } from "../../src/routes/channels/ChannelRoute";
 import { MessageRoute } from "../../src/routes/message/MessageRoute";
 import { DatabaseClient } from "../../src/database/DatabaseClient";
 import { DeliveryDispatcher } from "../../src/services/DeliveryDispatcher";
 import { EventHandler } from "../../src/telegram/EventHandler";
 import { S3UploadService } from "../../src/services/S3UploadService";
+import { UpdatePositionStore, type UpdateManagerInternals } from "../../src/telegram/UpdatePositionStore";
+
+beforeEach(() => {
+	vi.spyOn(UpdatePositionStore, "load").mockResolvedValue(null);
+	vi.spyOn(UpdatePositionStore, "save").mockResolvedValue(undefined);
+});
 
 describe("outgoing Telegram replies", () => {
 	it("forwards a text reply target into sent-message reconstruction", async () => {
@@ -320,7 +326,7 @@ describe("forwarded update payload", () => {
 
 	it("stamps the receiving session hash on a realtime update", async () => {
 		const inserted = stubPersistence();
-		const handler = new EventHandler({} as never, "7920216818", sessionString);
+		const handler = new EventHandler({ updateManager: { channels: new Map() } } as never, "7920216818", sessionString);
 
 		(handler as unknown as { handleRawUpdate: (u: Api.TypeUpdate) => void }).handleRawUpdate(
 			new Api.UpdateDeleteMessages({ messages: [9465], pts: 1, ptsCount: 1 }),
@@ -336,7 +342,7 @@ describe("forwarded update payload", () => {
 
 	it("stamps the sending session hash on a captured sent message", async () => {
 		const inserted = stubPersistence();
-		const handler = new EventHandler({} as never, "7920216818", sessionString);
+		const handler = new EventHandler({ updateManager: { channels: new Map() } } as never, "7920216818", sessionString);
 
 		await handler.captureSentResult(
 			new Api.UpdateShortSentMessage({ id: 3599, pts: 1, ptsCount: 1, date: 1785738169, out: true }),
@@ -1321,5 +1327,281 @@ describe("session problems found on an API call", () => {
 		await vi.advanceTimersByTimeAsync(0);
 
 		expect(reportSessionProblem).not.toHaveBeenCalled();
+	});
+});
+
+describe("update position", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	function deferred() {
+		let resolve!: () => void;
+		let reject!: (error: unknown) => void;
+		const promise = new Promise<void>((settle, fail) => {
+			resolve = settle;
+			reject = fail;
+		});
+		return { promise, resolve, reject };
+	}
+
+	function holdPersists() {
+		const pending: ReturnType<typeof deferred>[] = [];
+		vi.spyOn(
+			EventHandler.prototype as unknown as { persistUpdate: () => Promise<void> },
+			"persistUpdate",
+		).mockImplementation(() => {
+			const persist = deferred();
+			pending.push(persist);
+			return persist.promise;
+		});
+		return pending;
+	}
+
+	it("saves the position only once the updates before it are stored", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const pending = holdPersists();
+		const { client } = createOfflineClient(() => emptyDialogs);
+		const handler = await startHandler(client);
+
+		client.updateManager.onUpdates(incomingShortMessage(101));
+		client.updateManager.onUpdates(incomingShortMessage(102));
+		await vi.advanceTimersByTimeAsync(10);
+		expect(pending).toHaveLength(2);
+
+		pending[0].resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(UpdatePositionStore.save).not.toHaveBeenCalled();
+
+		pending[1].resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(UpdatePositionStore.save).toHaveBeenLastCalledWith(
+			"session-1",
+			expect.objectContaining({ pts: 102 }),
+		);
+		handler.stop();
+	});
+
+	it("does not save the position past an update that failed to store", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const pending = holdPersists();
+		const { client } = createOfflineClient(() => emptyDialogs);
+		const handler = await startHandler(client);
+
+		client.updateManager.onUpdates(incomingShortMessage(101));
+		await vi.advanceTimersByTimeAsync(10);
+		pending[0].reject(new Error("database down"));
+		await vi.advanceTimersByTimeAsync(10);
+		expect(UpdatePositionStore.save).not.toHaveBeenCalled();
+
+		client.updateManager.onUpdates(incomingShortMessage(102));
+		await vi.advanceTimersByTimeAsync(10);
+		pending[1].resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(UpdatePositionStore.save).toHaveBeenCalledTimes(1);
+		handler.stop();
+	});
+
+	it("drains by waiting for the updates in flight and then saving the position", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const pending = holdPersists();
+		const { client } = createOfflineClient(() => emptyDialogs);
+		const handler = await startHandler(client);
+		client.updateManager.onUpdates(incomingShortMessage(101));
+		await vi.advanceTimersByTimeAsync(10);
+
+		let drained = false;
+		void handler.drain().then(() => {
+			drained = true;
+		});
+		await vi.advanceTimersByTimeAsync(10);
+		expect(drained).toBe(false);
+
+		pending[0].resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(drained).toBe(true);
+		expect(UpdatePositionStore.save).toHaveBeenCalledWith(
+			"session-1",
+			expect.objectContaining({ pts: 101 }),
+		);
+	});
+
+	it("stores a group read receipt and saves the position again when the read participants reply is lost", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const inserted: { raw_payload: string }[] = [];
+		const d = {
+			select: () => ({
+				from: () => ({ where: () => ({ limit: () => [{ id: 7n, telegram_user_id: "7920216818" }] }) }),
+			}),
+			insert: () => ({
+				values: (row: { raw_payload: string }) => {
+					inserted.push(row);
+				},
+			}),
+		};
+		vi.spyOn(DatabaseClient, "getInstance").mockReturnValue({
+			execute: async (fn: (db: unknown) => unknown) => fn(d),
+		} as never);
+		vi.spyOn(DeliveryDispatcher, "wake").mockImplementation(() => undefined);
+		const { client, requests } = createOfflineClient((request) =>
+			request instanceof Api.messages.GetMessageReadParticipants
+				? new Promise(() => {})
+				: emptyDialogs,
+		);
+		const handler = await startHandler(client);
+
+		client.updateManager.onUpdates(
+			new Api.UpdateShort({
+				update: new Api.UpdateReadHistoryOutbox({
+					peer: new Api.PeerChat({ chatId: bigInt(5409940124) }),
+					maxId: 3599,
+					pts: 101,
+					ptsCount: 1,
+				}),
+				date: 1,
+			}),
+		);
+		await vi.advanceTimersByTimeAsync(119_000);
+		expect(
+			requests.some((request) => request instanceof Api.messages.GetMessageReadParticipants),
+		).toBe(true);
+		expect(inserted).toHaveLength(0);
+
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(inserted).toHaveLength(1);
+		expect(JSON.parse(inserted[0].raw_payload)).not.toHaveProperty("readParticipants");
+
+		client.updateManager.onUpdates(incomingShortMessage(102));
+		await vi.advanceTimersByTimeAsync(10);
+		expect(inserted).toHaveLength(2);
+		expect(UpdatePositionStore.save).toHaveBeenLastCalledWith(
+			"session-1",
+			expect.objectContaining({ pts: 102 }),
+		);
+		handler.stop();
+	});
+
+	it("fetches a supergroup gap that a getDifference answer reports", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		spyOnPersist();
+		const { client } = createOfflineClient(() => emptyDialogs);
+		const handler = await startHandler(client);
+		const updateManager = client.updateManager as unknown as UpdateManagerInternals;
+		updateManager.getOrCreateChannel("1234567890").pts.init(50);
+		const fetchChannelDifference = vi
+			.spyOn(updateManager, "fetchChannelDifference")
+			.mockResolvedValue(undefined);
+
+		(handler as unknown as { handleRawUpdate: (u: Api.TypeUpdate) => void }).handleRawUpdate(
+			new Api.UpdateChannelTooLong({ channelId: bigInt(1234567890), pts: 60 }),
+		);
+
+		expect(fetchChannelDifference).toHaveBeenCalledWith("1234567890");
+		handler.stop();
+	});
+
+	it("catches up from the stored position when the handler starts", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.mocked(UpdatePositionStore.load).mockResolvedValue({
+			pts: 40,
+			qts: 0,
+			date: 1,
+			seq: 0,
+			channels: {},
+		});
+		const { client, requests } = createOfflineClient((request) =>
+			request instanceof Api.updates.GetDifference
+				? new Api.updates.DifferenceEmpty({ date: 2, seq: 0 })
+				: emptyDialogs,
+		);
+
+		const handler = await startHandler(client);
+
+		const catchUps = requests.filter(
+			(request): request is Api.updates.GetDifference => request instanceof Api.updates.GetDifference,
+		);
+		expect(catchUps.map((request) => request.pts)).toEqual([40]);
+		handler.stop();
+	});
+});
+
+describe("update gap too long to replay", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	const getDifference = () => new Api.updates.GetDifference({ pts: 1, date: 1, qts: 0 });
+	const getChannelDifference = () =>
+		new Api.updates.GetChannelDifference({
+			channel: new Api.InputChannel({ channelId: bigInt(1), accessHash: bigInt(1) }),
+			filter: new Api.ChannelMessagesFilterEmpty(),
+			pts: 1,
+			limit: 100,
+		});
+	const invalidTimestamp = () =>
+		Object.assign(new Error("RPCError 400: PERSISTENT_TIMESTAMP_INVALID"), {
+			errorMessage: "PERSISTENT_TIMESTAMP_INVALID",
+			code: 400,
+		});
+
+	it.each([
+		["DifferenceTooLong", getDifference, () => Promise.resolve(new Api.updates.DifferenceTooLong({ pts: 9 }))],
+		[
+			"ChannelDifferenceTooLong",
+			getChannelDifference,
+			() =>
+				Promise.resolve(
+					new Api.updates.ChannelDifferenceTooLong({
+						dialog: {} as never,
+						messages: [],
+						chats: [],
+						users: [],
+					}),
+				),
+		],
+		["PERSISTENT_TIMESTAMP_INVALID", getDifference, () => Promise.reject(invalidTimestamp())],
+	])("stores one gap row and wakes delivery on %s", async (_name, request, answer) => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const inserted: { session_id: bigint; raw_payload: string }[] = [];
+		const d = {
+			select: () => ({
+				from: () => ({ where: () => ({ limit: () => [{ id: 7n, telegram_user_id: "7920216818" }] }) }),
+			}),
+			insert: () => ({
+				values: (row: { session_id: bigint; raw_payload: string }) => {
+					inserted.push(row);
+				},
+			}),
+		};
+		vi.spyOn(DatabaseClient, "getInstance").mockReturnValue({
+			execute: async (fn: (db: unknown) => unknown) => fn(d),
+		} as never);
+		const wake = vi.spyOn(DeliveryDispatcher, "wake").mockImplementation(() => undefined);
+		const { client } = createOfflineClient(() => emptyDialogs);
+		client.invoke = ((sent: unknown) =>
+			sent instanceof Api.messages.GetDialogs ? Promise.resolve(emptyDialogs) : answer()) as never;
+		const handler = await startHandler(client);
+
+		await client.invoke(request() as never).catch(() => {});
+		await vi.advanceTimersByTimeAsync(10);
+
+		expect(inserted).toHaveLength(1);
+		expect(JSON.parse(inserted[0].raw_payload)).toEqual({
+			event: "telegram_updates_too_long",
+			sessionHash: createHash("sha256").update("session-1", "utf8").digest("hex"),
+			receiverId: { userId: "7920216818", className: "PeerUser" },
+		});
+		expect(wake).toHaveBeenCalledWith(7n);
+		handler.stop();
 	});
 });

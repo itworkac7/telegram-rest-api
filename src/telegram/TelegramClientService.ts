@@ -11,6 +11,7 @@ import { SessionDisconnectReason } from "./SessionDisconnectReason";
 import { messages, telegramSessions, tenantMessageState } from "../database/schema";
 import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 import { TelegramLogger } from "./TelegramLogger";
+import { UpdatePositionStore, type UpdateManagerInternals } from "./UpdatePositionStore";
 
 const LOGOUT_DEADLINE_MS = 10_000;
 
@@ -383,6 +384,12 @@ export class TelegramClientService implements TelegramClientInterface {
 		);
 	}
 
+	static async drainAll(): Promise<void> {
+		await Promise.all(
+			[...TelegramClientService.eventHandlers.values()].map((handler) => handler.drain()),
+		);
+	}
+
 	// ── Static: Private Helpers ────────────────────────────────────────
 
 	private static startEventHandler(
@@ -420,6 +427,12 @@ export class TelegramClientService implements TelegramClientInterface {
 	// ── Instance Methods ───────────────────────────────────────────────
 
 	async connect(): Promise<void> {
+		const updateManager = this.client.updateManager as unknown as UpdateManagerInternals;
+		// A client holding no position asks Telegram for the current one on connect and skips the gap since the last client.
+		if (!updateManager.state) {
+			const position = await UpdatePositionStore.load(this.sessionId);
+			if (position) UpdatePositionStore.seed(updateManager, position);
+		}
 		await this.client.connect();
 	}
 

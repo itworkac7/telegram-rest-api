@@ -9,7 +9,16 @@ import {
 	timestamp,
 	integer,
 	index,
+	jsonb,
 } from "drizzle-orm/pg-core";
+
+export interface UpdatePosition {
+	pts: number;
+	qts: number;
+	date: number;
+	seq: number;
+	channels: Record<string, number>;
+}
 
 export const messageStatusEnum = pgEnum("MessageStatus", [
 	"downloaded",
@@ -29,6 +38,7 @@ export const telegramSessions = pgTable("telegram_sessions", {
 	callback_url: text("callback_url").notNull(),
 	status: varchar("status", { length: 50 }).notNull(),
 	disconnect_reason: varchar("disconnect_reason", { length: 100 }),
+	update_state: jsonb("update_state").$type<UpdatePosition>(),
 	created_at: timestamp("created_at", { precision: 3 })
 		.defaultNow()
 		.notNull(),

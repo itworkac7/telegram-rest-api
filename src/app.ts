@@ -78,4 +78,8 @@ export class Application {
 	async start(port: number, host = "0.0.0.0"): Promise<void> {
 		await this.server.listen({ port, host });
 	}
+
+	async stop(): Promise<void> {
+		await this.server.close();
+	}
 }

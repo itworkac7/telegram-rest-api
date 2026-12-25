@@ -1,0 +1,1 @@
+ALTER TABLE "telegram_sessions" ADD COLUMN "update_state" jsonb;

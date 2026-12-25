@@ -48,6 +48,7 @@ import { DatabaseClient } from "../../src/database/DatabaseClient";
 import { SessionCallbackService } from "../../src/services/SessionCallbackService";
 import { TelegramClientService } from "../../src/telegram/TelegramClientService";
 import { TelegramSessionWatchdog } from "../../src/telegram/TelegramSessionWatchdog";
+import { UpdatePositionStore, type UpdateManagerInternals } from "../../src/telegram/UpdatePositionStore";
 import { messages, telegramSessions, tenantMessageState } from "../../src/database/schema";
 
 describe("TelegramClientService event handler", () => {
@@ -1274,5 +1275,47 @@ describe("TelegramClientService logging identity", () => {
 		expect(lines[0]).not.toContain("user=");
 		expect(lines[1]).toContain(`user=42 ${floodLine}`);
 		expect(TelegramClientService.telegramUserIdOf("session-x")).toBe("42");
+	});
+});
+
+describe("TelegramClientService connect", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		vi.restoreAllMocks();
+	});
+
+	it("starts a new client at the stored update position, so it fetches what came in since", async () => {
+		vi.stubEnv("TELEGRAM_API_ID", "1");
+		vi.stubEnv("TELEGRAM_API_HASH", "hash");
+		const { Api, TelegramClient } = await import("teleproto");
+		vi.spyOn(TelegramClient.prototype, "connect").mockResolvedValue(true);
+		vi.spyOn(UpdatePositionStore, "load").mockResolvedValue({
+			pts: 40,
+			qts: 3,
+			date: 5,
+			seq: 2,
+			channels: { "1234567890": 70 },
+		});
+		const service = TelegramClientService.create("");
+
+		await service.connect();
+
+		const client = service.getClient();
+		const requests: unknown[] = [];
+		client.invoke = (async (request: unknown) => {
+			requests.push(request);
+			return new Api.updates.DifferenceEmpty({ date: 6, seq: 2 });
+		}) as never;
+		await client.updateManager.ensureState();
+		await client.updateManager.catchUp();
+
+		expect(requests.some((request) => request instanceof Api.updates.GetState)).toBe(false);
+		expect(
+			requests
+				.filter((request) => request instanceof Api.updates.GetDifference)
+				.map((request) => (request as InstanceType<typeof Api.updates.GetDifference>).pts),
+		).toEqual([40]);
+		const updateManager = client.updateManager as unknown as UpdateManagerInternals;
+		expect(updateManager.channels.get("1234567890")?.pts.current()).toBe(70);
 	});
 });
