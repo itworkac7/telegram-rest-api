@@ -1617,6 +1617,31 @@ describe("update position", () => {
 		handler.stop();
 	});
 
+	it("fetches each stored supergroup's difference when the handler starts", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.mocked(UpdatePositionStore.load).mockResolvedValue({
+			pts: 40,
+			qts: 0,
+			date: 1,
+			seq: 0,
+			channels: { "1234567890": 70 },
+		});
+		const { client } = createOfflineClient((request) =>
+			request instanceof Api.updates.GetDifference
+				? new Api.updates.DifferenceEmpty({ date: 2, seq: 0 })
+				: emptyDialogs,
+		);
+		const fetchChannelDifference = vi
+			.spyOn(client.updateManager as unknown as UpdateManagerInternals, "fetchChannelDifference")
+			.mockResolvedValue(undefined);
+
+		const handler = await startHandler(client);
+
+		expect(fetchChannelDifference).toHaveBeenCalledWith("1234567890");
+		handler.stop();
+	});
+
 	it("fetches a message missed before the rebuild from the stored position after two lost catch-up replies", async () => {
 		vi.useFakeTimers();
 		vi.stubEnv("TELEGRAM_API_ID", "1");
