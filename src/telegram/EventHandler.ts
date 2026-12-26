@@ -167,6 +167,10 @@ export class EventHandler {
 			updateManager.recentMessageKeys.clear();
 			updateManager.recentMessageQueue.length = 0;
 			await this.client.catchUp();
+			// catchUp fetches only the global difference; a supergroup's gap would wait for its next update.
+			for (const channelId of Object.keys(position.channels)) {
+				void updateManager.fetchChannelDifference(channelId);
+			}
 		}
 
 		await this.delay(INIT_DELAY_MS);
