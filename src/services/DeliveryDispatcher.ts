@@ -1,4 +1,4 @@
-import { eq, and, asc, lte, isNull, ne, notLike, or, count } from "drizzle-orm";
+import { eq, and, asc, lte, inArray, isNull, ne, or, count } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { messages, telegramSessions, tenantMessageState } from "../database/schema";
@@ -25,27 +25,15 @@ const CALLBACK_TIMEOUT_MS = parseInt(
 
 export const STRANDED_ERROR = "stranded by the old delivery cursor";
 
-/**
- * Failed rows that wait for the tenant to come back: no HTTP answer, or a 5xx.
- * Rows refused with a 4xx and rows marked {@link STRANDED_ERROR} (the old
- * cursor already delivered them) stay failed and must never be sent again.
- */
-export const awaitsReplay = () =>
-	and(
-		eq(messages.status, "delivery_failed"),
-		or(
-			isNull(messages.last_delivery_error),
-			and(
-				ne(messages.last_delivery_error, STRANDED_ERROR),
-				notLike(messages.last_delivery_error, "HTTP 4%"),
-			),
-		),
-	);
+/** Rows the old cursor already delivered are marked failed with {@link STRANDED_ERROR}; they must never be sent again. */
+export const notStranded = () =>
+	or(isNull(messages.last_delivery_error), ne(messages.last_delivery_error, STRANDED_ERROR));
 
 const undelivered = (sessionId: bigint) =>
 	and(
 		eq(messages.session_id, sessionId),
-		or(eq(messages.status, "downloaded"), awaitsReplay()),
+		inArray(messages.status, ["downloaded", "delivery_failed"]),
+		notStranded(),
 	);
 
 /**
@@ -71,9 +59,8 @@ const undelivered = (sessionId: bigint) =>
  * Retry behaviour: a failed POST sets `next_delivery_attempt_at` with linear
  * back-off and the chain parks; the sweeper re-wakes the session once the
  * delay expires. After `CALLBACK_MAX_RETRIES` the message is marked
- * `delivery_failed`. If the tenant was unreachable, the failed row stays the
- * head of its session's queue and blocks the newer rows, so order is kept; the
- * sweeper replays it. A row refused with a 4xx leaves the queue for good.
+ * `delivery_failed`. A failed row stays the head of its session's queue and
+ * blocks the newer rows, so order is kept; the sweeper replays it.
  */
 export class DeliveryDispatcher {
 	/** The running delivery chain (or flush) of each session. */
@@ -353,7 +340,6 @@ export class DeliveryDispatcher {
 			});
 
 			if (!res.ok) {
-				// awaitsReplay() matches stored errors on this "HTTP <status>" prefix.
 				return {
 					ok: false,
 					error: `HTTP ${res.status} ${res.statusText}`,

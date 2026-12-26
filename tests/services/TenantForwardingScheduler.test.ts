@@ -136,24 +136,15 @@ describe("TenantForwardingScheduler (recovery sweeper)", () => {
 		});
 		const query = new PgDialect().sqlToQuery(replay.where);
 		expect(query.sql).toBe(
-			'(("messages"."status" = $1 and ("messages"."last_delivery_error" is null or ("messages"."last_delivery_error" <> $2 and "messages"."last_delivery_error" not like $3))) and "messages"."session_id" in (select "id" from "telegram_sessions" where ("telegram_sessions"."server_name" = $4 and "telegram_sessions"."status" = $5)))',
+			'("messages"."status" = $1 and ("messages"."last_delivery_error" is null or "messages"."last_delivery_error" <> $2) and "messages"."session_id" in (select "id" from "telegram_sessions" where ("telegram_sessions"."server_name" = $3 and "telegram_sessions"."status" = $4)))',
 		);
 		expect(query.params).toEqual([
 			"delivery_failed",
 			"stranded by the old delivery cursor",
-			"HTTP 4%",
 			"test-server",
 			"active",
 		]);
 		expect(logSpy).toHaveBeenCalledWith("[ForwardingSweeper] Replayed 3 failed messages");
 		expect(wakeSpy).toHaveBeenCalledWith(BigInt(4));
-	});
-
-	it("does not replay messages refused with a 4xx", async () => {
-		await (new TenantForwardingScheduler() as any)["sweep"]();
-
-		const query = new PgDialect().sqlToQuery(replays[0].where);
-		const [, parameter] = query.sql.match(/"last_delivery_error" not like \$(\d+)/)!;
-		expect(query.params[Number(parameter) - 1]).toBe("HTTP 4%");
 	});
 });

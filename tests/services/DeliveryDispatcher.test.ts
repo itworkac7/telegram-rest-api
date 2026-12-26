@@ -119,21 +119,18 @@ interface MessageRow {
 let messageTable: MessageRow[] | null = null;
 
 const UNDELIVERED_SQL =
-	'("messages"."session_id" = $1 and ("messages"."status" = $2 or ("messages"."status" = $3 and ("messages"."last_delivery_error" is null or ("messages"."last_delivery_error" <> $4 and "messages"."last_delivery_error" not like $5)))))';
+	'("messages"."session_id" = $1 and "messages"."status" in ($2, $3) and ("messages"."last_delivery_error" is null or "messages"."last_delivery_error" <> $4))';
 
 function undeliveredRows(condition: SQL): MessageRow[] {
 	const { sql, params } = renderCondition(condition);
 	expect(sql).toBe(UNDELIVERED_SQL);
-	const [sessionId, queued, failed, stranded, refusedPattern] = params;
-	const refusedPrefix = String(refusedPattern).replace(/%$/, "");
+	const [sessionId, statusA, statusB, stranded] = params;
 	return messageTable!
 		.filter(
 			(row) =>
 				row.session_id === sessionId &&
-				(row.status === queued ||
-					(row.status === failed &&
-						row.last_delivery_error !== stranded &&
-						!row.last_delivery_error?.startsWith(refusedPrefix))),
+				[statusA, statusB].includes(row.status) &&
+				row.last_delivery_error !== stranded,
 		)
 		.sort((a, b) => Number(a.id - b.id));
 }
@@ -418,7 +415,7 @@ describe("DeliveryDispatcher.forwardNext", () => {
 		expect(trackedSelectConditions).toHaveLength(1);
 		const condition = trackedSelectConditions[0];
 		expect(condition.sql).toBe(UNDELIVERED_SQL);
-		expect(condition.params).toEqual([SESSION_ID, "downloaded", "delivery_failed", STRANDED_ERROR, "HTTP 4%"]);
+		expect(condition.params).toEqual([SESSION_ID, "downloaded", "delivery_failed", STRANDED_ERROR]);
 		expect(trackedOrderings).toHaveLength(1);
 		expect(trackedOrderings[0].sql).toBe('"messages"."id" asc');
 		expect(trackedLimits).toEqual([1]);
@@ -613,19 +610,14 @@ describe("DeliveryDispatcher order behind a failed message", () => {
 
 	let posted: string[];
 	let failingPayloads: Set<string>;
-	let refusedPayloads: Set<string>;
 
 	beforeEach(() => {
 		posted = [];
 		failingPayloads = new Set();
-		refusedPayloads = new Set();
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (_url: string, options: { body: string }) => {
 				posted.push(options.body);
-				if (refusedPayloads.has(options.body)) {
-					return { ok: false, status: 403, statusText: "Forbidden" };
-				}
 				return failingPayloads.has(options.body)
 					? { ok: false, status: 503, statusText: "Service Unavailable" }
 					: { ok: true, status: 200, statusText: "OK" };
@@ -645,8 +637,8 @@ describe("DeliveryDispatcher order behind a failed message", () => {
 
 	const drain = () => (DeliveryDispatcher as any)["drainSession"](SESSION_ID);
 
-	it.each(["fetch failed", "HTTP 503 Service Unavailable"])("holds newer messages behind one failed with '%s' until it is reset, then delivers in id order", async (error) => {
-		messageTable = [row(1, "delivery_failed", { last_delivery_error: error }), row(2, "downloaded")];
+	it("holds newer messages behind a failed one until it is reset, then delivers in id order", async () => {
+		messageTable = [row(1, "delivery_failed"), row(2, "downloaded")];
 
 		await drain();
 		expect(posted).toEqual([]);
@@ -666,30 +658,6 @@ describe("DeliveryDispatcher order behind a failed message", () => {
 
 		expect(posted).toEqual(['{"id":2}']);
 		expect(messageTable.map((message) => message.id)).toEqual([BigInt(1)]);
-	});
-
-	it("marks a message refused with a 4xx failed after its attempts and then delivers the next one", async () => {
-		messageTable = [
-			row(1, "downloaded", { delivery_retry_count: 2, last_delivery_error: "HTTP 403 Forbidden" }),
-			row(2, "downloaded"),
-		];
-		refusedPayloads.add('{"id":1}');
-
-		await drain();
-		expect(posted).toEqual(['{"id":1}']);
-		expect(messageTable[0].status).toBe("delivery_failed");
-
-		await drain();
-		expect(posted).toEqual(['{"id":1}', '{"id":2}']);
-		expect(messageTable.map((message) => message.id)).toEqual([BigInt(1)]);
-	});
-
-	it("answers true from the flush without a POST when only refused messages are left", async () => {
-		messageTable = [row(1, "delivery_failed", { last_delivery_error: "HTTP 403 Forbidden" })];
-
-		await expect(DeliveryDispatcher.flush(SESSION_ID, CALLBACK_URL)).resolves.toBe(true);
-
-		expect(posted).toEqual([]);
 	});
 
 	it("flushes failed and backed-off messages in id order and answers true when none is left", async () => {
