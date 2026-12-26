@@ -3043,35 +3043,6 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(invalidate).not.toHaveBeenCalled();
 		});
 
-		it("is not rebuilt a second time when the new client loses its replies too, but ended by the stall check", async () => {
-			const lossy = addPooledSession("lossy");
-			lossy.serverPosition = 500;
-			addHealthySessions(2);
-
-			await tickNow();
-			await tickEveryMinute(4);
-			await reportLostCatchUps("lossy");
-			await tickNow();
-			expect(pooledSessionIds.has("lossy")).toBe(true);
-
-			await tickEveryMinute(4);
-			await reportLostCatchUps("lossy");
-
-			expect(createCallsOf("lossy")).toBe(1);
-			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
-			expect(invalidate).not.toHaveBeenCalled();
-
-			await tickEveryMinute(2);
-
-			expect(createCallsOf("lossy")).toBe(1);
-			expect(invalidate).toHaveBeenCalledTimes(1);
-			expect(invalidate).toHaveBeenCalledWith(
-				"lossy",
-				"receiving_updates_stalled",
-				expect.objectContaining({ trigger: "stalled" }),
-			);
-		});
-
 		it("is left alone while it is being reconnected", async () => {
 			const reconnecting = addDeadSession("reconnecting");
 			connectNeverSettles(reconnecting);
@@ -3093,8 +3064,7 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			await reportLostCatchUps("lossy");
 			await tickNow();
 			if (createCallsOf("lossy") === 1) attemptMinutes.push(0);
-			expect(reconnectingNotices("lossy")).toHaveLength(0);
-			expect(reconnectFailedNotices("lossy")).toHaveLength(1);
+			expect(reconnectingNotices("lossy")).toHaveLength(1);
 			for (let minute = 1; minute <= 8; minute++) {
 				const attemptsBefore = createCallsOf("lossy");
 				await tickEveryMinute(1);

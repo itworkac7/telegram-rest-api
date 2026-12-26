@@ -36,10 +36,9 @@ interface TelegramSessionRecord {
  * 2. **Stalled session** — a session is pooled and authorized, but its update
  *    position stays behind the server for several minutes. It is reconnected
  *    once with a fresh client, without telling Chat-X; if it stalls again
- *    before the fresh client has received an update, it is ended. A rebuild
- *    after lost catch-up replies counts as that one reconnect. Nothing is
- *    done while most of the pool is behind, which points to a Telegram issue
- *    rather than to one session.
+ *    before the fresh client has received an update, it is ended. Nothing is done
+ *    while most of the pool is behind, which points to a Telegram issue rather
+ *    than to one session.
  *
  * 3. **Session that is not connected** — a session is active in the database
  *    but absent from the pool (e.g. the process crashed and restarted without
@@ -146,7 +145,7 @@ export class TelegramSessionWatchdog {
 	>();
 
 	/**
-	 * Sessions reconnected because of a stall or lost catch-up replies, with the fresh
+	 * Sessions reconnected because of a stall, with the fresh
 	 * client's first local pts (null until read). A client without a stored position starts
 	 * at the server's pts, so being level proves nothing; only a pts above that first
 	 * reading shows an update arrived.
@@ -262,9 +261,6 @@ export class TelegramSessionWatchdog {
 			await this.runOncePerSession(sessionId, async () => {
 				if (kind === "catch_up_lost") {
 					if (this.isReconnecting(sessionId)) return;
-					// Already reconnected once and nothing arrived since: the stall check ends it.
-					if (this.stallReconnectBaselines.has(sessionId)) return;
-					this.stallReconnectBaselines.set(sessionId, null);
 					console.warn(
 						`[Watchdog] Session=${TelegramUtils.hashSession(sessionId).slice(0, 12)} lost ${LOST_CATCH_UP_REPLIES_BEFORE_REBUILD} catch-up replies in a row — rebuilding the connection`,
 					);
